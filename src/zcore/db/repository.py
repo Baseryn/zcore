@@ -102,23 +102,18 @@ class AbstractRepository(Generic[ModelType]):
         return self.pk_names[0]
 
     @property
-    def cursor_field(self) -> str:
+    def cursor_field(self) -> str | None:
         """Resolve the default cursor coordinate field (ORM attribute key).
 
         Returns:
-            The explicitly configured cursor field or the single primary key ORM attribute key.
-
-        Raises:
-            AttributeError: If invoked on a composite model without an explicit cursor field.
+            The explicitly configured cursor field, the single primary key ORM attribute key,
+            or None for composite primary key models to allow multi-column PK keyset pagination.
         """
         if self._cursor_field is not None:
             return self._cursor_field
 
         if self.is_composite_pk:
-            raise AttributeError(
-                f"Model '{self.model.__name__}' has a composite primary key {self.pk_keys}. "
-                "Explicitly set 'self.cursor_field' on the repository or provide sorting criteria in requests."
-            )
+            return None
 
         return self.pk_keys[0]
 

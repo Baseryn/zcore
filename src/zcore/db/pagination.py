@@ -7,7 +7,6 @@ and inspecting declarative model primary keys dynamically.
 """
 
 import base64
-import contextlib
 import math
 import uuid
 from collections.abc import Sequence
@@ -19,9 +18,9 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, func, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
-from sqlalchemy.sql.sqltypes import Date, DateTime
 
 from zcore.config import settings
+from zcore.db.utils import coerce_column_value
 from zcore.exceptions.base import ValidationError
 from zcore.utils.helpers import json_dumps, json_loads
 
@@ -149,7 +148,7 @@ class PageNumberPagination(BasePagination[T]):
     async def paginate(
         self, session: AsyncSession, query: Select, params: PageNumberParams, model: Any
     ) -> PaginatedResult[T]:
-        """Paginate results using page numbers and offsets.
+        """Paginate results using page numbers and offsets with deterministic ordering.
 
         Args:
             session: The active asynchronous database session.
@@ -168,18 +167,35 @@ class PageNumberPagination(BasePagination[T]):
         size: int = int(raw_size) if raw_size is not None else 20
         offset = (page - 1) * size
 
+        mapper = inspect(model)
+        pk_cols = list(mapper.primary_key)
+
         if params.sort_by:
-            valid_columns = {col.key for col in inspect(model).columns}
+            valid_columns = {col.key for col in mapper.columns}
             if params.sort_by not in valid_columns:
                 raise ValidationError(
                     message=f"Invalid sort field: '{params.sort_by}' on {model.__name__}"
                 )
 
             col = getattr(model, params.sort_by)
-            if params.sort_order == "desc":
-                query = query.order_by(col.desc())
-            else:
-                query = query.order_by(col.asc())
+            order_fn = (lambda c: c.desc()) if params.sort_order == "desc" else (lambda c: c.asc())
+            order_clauses = [order_fn(col)]
+            for pk_col in pk_cols:
+                if pk_col.key != params.sort_by:
+                    order_clauses.append(order_fn(pk_col))
+            query = query.order_by(None).order_by(*order_clauses)
+        else:
+            existing_order = list(getattr(query, "_order_by_clauses", ()))
+            existing_keys: set[str] = set()
+            for clause in existing_order:
+                elem = getattr(clause, "element", clause)
+                elem_key = getattr(elem, "key", None)
+                if elem_key:
+                    existing_keys.add(elem_key)
+
+            tie_breakers = [pk_col.asc() for pk_col in pk_cols if pk_col.key not in existing_keys]
+            if tie_breakers:
+                query = query.order_by(*tie_breakers)
 
         total = None
         total_pages = None
@@ -219,7 +235,7 @@ class PageNumberPagination(BasePagination[T]):
 
 
 class CursorPagination(BasePagination[T]):
-    """Keyset-based cursor pagination strategy with dynamic primary key inspection."""
+    """Keyset-based cursor pagination strategy supporting single and composite primary keys."""
 
     params_class = CursorParams
 
@@ -228,33 +244,62 @@ class CursorPagination(BasePagination[T]):
 
         Args:
             cursor_field: The model field key used to coordinate position boundaries.
-                If None, dynamically defaults to the model's inspected primary key.
+                If None, dynamically defaults to the model's inspected primary key(s).
             order: The sorting order ('asc' or 'desc'). Defaults to "desc".
         """
         self.cursor_field = cursor_field
         self.order = order.lower() if order else "desc"
 
-    def _encode_cursor(self, last_item: Any, cursor_field: str, pk_name: str) -> str:
+    @staticmethod
+    def _serialize_cursor_value(value: Any) -> Any:
+        """Serialize a Python column value into a JSON-safe cursor representation.
+
+        Args:
+            value: The raw Python value retrieved from a model attribute.
+
+        Returns:
+            A JSON-serializable primitive representation of the value.
+        """
+        if isinstance(value, datetime):
+            normalized = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+            return normalized.isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, (uuid.UUID, Decimal)):
+            return str(value)
+        return value
+
+    def _encode_cursor(
+        self,
+        last_item: Any,
+        cursor_field: str | None,
+        pk_cols: tuple[Any, ...],
+    ) -> str:
         """Serialize and encode an entity's coordinate parameters to base64.
 
         Args:
             last_item: The boundary database model record to serialize.
-            cursor_field: The resolved coordinate field name.
-            pk_name: The inspected primary key column identifier of the entity.
+            cursor_field: The resolved coordinate field key, or None for pure PK keyset mode.
+            pk_cols: Inspected SQLAlchemy primary key columns of the entity.
 
         Returns:
             A base64 encoded URL-safe string representation of the cursor coordinate payload.
         """
-        value = getattr(last_item, cursor_field, None)
-        if isinstance(value, datetime):
-            value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-            value = value.isoformat()
-        elif isinstance(value, date):
-            value = value.isoformat()
-        elif isinstance(value, (uuid.UUID, Decimal)):
-            value = str(value)
+        value = (
+            self._serialize_cursor_value(getattr(last_item, cursor_field, None))
+            if cursor_field is not None
+            else None
+        )
 
-        payload = {"value": value, "pk": str(getattr(last_item, pk_name, ""))}
+        if len(pk_cols) == 1:
+            pk_payload: Any = str(getattr(last_item, pk_cols[0].key, ""))
+        else:
+            pk_payload = {
+                col.key: self._serialize_cursor_value(getattr(last_item, col.key, None))
+                for col in pk_cols
+            }
+
+        payload = {"value": value, "pk": pk_payload}
 
         json_str = json_dumps(payload)
         encoded = base64.urlsafe_b64encode(json_str.encode()).decode()
@@ -297,7 +342,7 @@ class CursorPagination(BasePagination[T]):
     async def paginate(
         self, session: AsyncSession, query: Select, params: CursorParams, model: Any
     ) -> PaginatedResult[T]:
-        """Paginate results using encoded keyset cursors.
+        """Paginate results using encoded keyset cursors for single or composite primary keys.
 
         Args:
             session: The active asynchronous database session.
@@ -309,82 +354,106 @@ class CursorPagination(BasePagination[T]):
             A keyset-based PaginatedResult container.
 
         Raises:
-            ValidationError: If the specified cursor_field is invalid or not located
-                on the target database model.
+            ValidationError: If the specified cursor_field or cursor payload is invalid
+                for the target database model.
         """
         raw_size = params.size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
         size: int = int(raw_size) if raw_size is not None else 20
         cursor_data = self._decode_cursor(params.cursor) if params.cursor else None
 
         mapper = inspect(model)
-        pk_col = mapper.primary_key[0]
-        pk_name = pk_col.name
+        pk_cols = tuple(mapper.primary_key)
+        pk_keys = tuple(col.key for col in pk_cols)
 
-        effective_cursor_field = params.cursor_field or self.cursor_field or pk_name
+        effective_cursor_field = params.cursor_field or self.cursor_field
+        if effective_cursor_field is None and len(pk_cols) == 1:
+            effective_cursor_field = pk_keys[0]
+
         effective_order = (params.order or self.order or "desc").lower()
+        if effective_order not in ("asc", "desc"):
+            raise ValidationError(
+                message=f"Invalid cursor order: '{effective_order}'. Expected 'asc' or 'desc'."
+            )
 
         valid_columns = {col.key for col in mapper.columns}
-        if effective_cursor_field not in valid_columns:
+        if effective_cursor_field is not None and effective_cursor_field not in valid_columns:
             raise ValidationError(
                 message=f"Invalid cursor field: '{effective_cursor_field}' on {model.__name__}"
             )
 
-        col = getattr(model, effective_cursor_field)
+        if effective_cursor_field is None:
+            keyset_cols = [getattr(model, col.key) for col in pk_cols]
+        else:
+            cursor_attr = getattr(model, effective_cursor_field)
+            keyset_cols = [cursor_attr] + [
+                getattr(model, col.key) for col in pk_cols if col.key != effective_cursor_field
+            ]
 
         if cursor_data:
-            val = cursor_data["value"]
-            last_pk = cursor_data["pk"]
+            raw_pk = cursor_data["pk"]
 
-            try:
-                pk_type = getattr(pk_col.type, "python_type", None)
-            except (NotImplementedError, AttributeError):
-                pk_type = None
-
-            if pk_type is int and isinstance(last_pk, str):
-                with contextlib.suppress(ValueError):
-                    last_pk = int(last_pk)
-            elif pk_type is uuid.UUID and isinstance(last_pk, str):
-                with contextlib.suppress(ValueError):
-                    last_pk = uuid.UUID(last_pk)
-
-            try:
-                col_type = getattr(col.type, "python_type", None)
-            except (NotImplementedError, AttributeError):
-                col_type = None
-
-            if (col_type is datetime or isinstance(col.type, DateTime)) and isinstance(val, str):
-                with contextlib.suppress(ValueError):
-                    val = datetime.fromisoformat(val)
-            elif (col_type is date or isinstance(col.type, Date)) and isinstance(val, str):
-                with contextlib.suppress(ValueError):
-                    val = date.fromisoformat(val.split("T")[0])
-            elif col_type is uuid.UUID and isinstance(val, str):
-                with contextlib.suppress(ValueError):
-                    val = uuid.UUID(val)
-            elif col_type is int and isinstance(val, str):
-                with contextlib.suppress(ValueError):
-                    val = int(val)
-            elif col_type is float and isinstance(val, str):
-                with contextlib.suppress(ValueError):
-                    val = float(val)
-
-            if effective_cursor_field == pk_name:
-                query = query.where(col < val if effective_order == "desc" else col > val)
-            else:
-                if effective_order == "desc":
-                    query = query.where(or_(col < val, and_(col == val, pk_col < last_pk)))
+            if len(pk_cols) == 1:
+                if isinstance(raw_pk, dict):
+                    col_key = pk_cols[0].key
+                    col_name = pk_cols[0].name
+                    if col_key in raw_pk:
+                        raw_pk_map = {col_key: raw_pk[col_key]}
+                    elif col_name in raw_pk:
+                        raw_pk_map = {col_key: raw_pk[col_name]}
+                    else:
+                        raise ValidationError(message="Malformed cursor parameter provided.")
                 else:
-                    query = query.where(or_(col > val, and_(col == val, pk_col > last_pk)))
+                    raw_pk_map = {pk_cols[0].key: raw_pk}
+            else:
+                if not isinstance(raw_pk, dict):
+                    raise ValidationError(message="Malformed cursor parameter provided.")
+                raw_pk_map = {}
+                for col in pk_cols:
+                    if col.key in raw_pk:
+                        raw_pk_map[col.key] = raw_pk[col.key]
+                    elif col.name in raw_pk:
+                        raw_pk_map[col.key] = raw_pk[col.name]
+                    else:
+                        raise ValidationError(message="Malformed cursor parameter provided.")
+
+            keyset_vals: list[Any] = []
+            for idx, k_col in enumerate(keyset_cols):
+                if effective_cursor_field is not None and idx == 0:
+                    raw_val = (
+                        raw_pk_map[k_col.key]
+                        if k_col.key in raw_pk_map and cursor_data["value"] is None
+                        else cursor_data["value"]
+                    )
+                else:
+                    raw_val = raw_pk_map[k_col.key]
+                keyset_vals.append(coerce_column_value(k_col, raw_val))
+
+            clauses: list[Any] = []
+            for i, (k_col, k_val) in enumerate(zip(keyset_cols, keyset_vals, strict=True)):
+                if k_val is None:
+                    continue
+                cmp_expr = (k_col < k_val) if effective_order == "desc" else (k_col > k_val)
+                if i == 0:
+                    clauses.append(cmp_expr)
+                else:
+                    eq_prefix = [
+                        (
+                            keyset_cols[j].is_(None)
+                            if keyset_vals[j] is None
+                            else keyset_cols[j] == keyset_vals[j]
+                        )
+                        for j in range(i)
+                    ]
+                    clauses.append(and_(*eq_prefix, cmp_expr))
+
+            if clauses:
+                query = query.where(or_(*clauses) if len(clauses) > 1 else clauses[0])
 
         query = query.order_by(None)
-
-        if effective_cursor_field == pk_name:
-            query = query.order_by(col.desc() if effective_order == "desc" else col.asc())
-        else:
-            if effective_order == "desc":
-                query = query.order_by(col.desc(), pk_col.desc())
-            else:
-                query = query.order_by(col.asc(), pk_col.asc())
+        order_clauses = [
+            col.desc() if effective_order == "desc" else col.asc() for col in keyset_cols
+        ]
+        query = query.order_by(*order_clauses)
 
         paginated_query = query.limit(size + 1)
         items_result = await session.execute(paginated_query)
@@ -395,7 +464,7 @@ class CursorPagination(BasePagination[T]):
 
         if has_more:
             items = items[:size]
-            next_cursor = self._encode_cursor(items[-1], effective_cursor_field, pk_name)
+            next_cursor = self._encode_cursor(items[-1], effective_cursor_field, pk_cols)
 
         meta = {"next_cursor": next_cursor, "has_more": has_more, "size": size}
         return PaginatedResult(data=items, meta=meta)
