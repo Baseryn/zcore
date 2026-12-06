@@ -13,7 +13,7 @@ from collections.abc import Callable
 from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, model_validator
-from sqlalchemy import String, and_, asc, cast, desc, inspect, not_, or_, select
+from sqlalchemy import String, and_, asc, cast, desc, inspect, not_, or_, select, tuple_
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.sql import Select
 
@@ -29,12 +29,14 @@ ModelType = TypeVar("ModelType", bound=Base)
 class FilterItem(BaseModel):
     """Pydantic model representing a single, structured filtering condition.
 
-    Can model simple comparisons, case-sensitive/insensitive text matching, inverted operators,
-    or nested relational logical groups ('and', 'or', 'not').
+    Can model simple comparisons, composite tuple comparisons, case-sensitive/insensitive
+    text matching, inverted operators, or nested relational logical groups ('and', 'or', 'not').
 
     Attributes:
         field: The dotted path representation of the field to filter (e.g., "owner.email").
             Defaults to None.
+        fields: Ordered list of direct column names for composite tuple comparisons
+            (e.g., ["tenant_id", "id"]). Defaults to None.
         op: The logical comparison, negation, or grouping operator to evaluate.
         value: The parameter value used during evaluation. Defaults to None.
         items: Nested list of sub-filters to evaluate when the operator is 'or', 'and', or 'not'.
@@ -42,6 +44,7 @@ class FilterItem(BaseModel):
     """
 
     field: str | None = None
+    fields: list[str] | None = None
     op: Literal[
         "eq",
         "ne",
@@ -71,6 +74,14 @@ class FilterItem(BaseModel):
     ]
     value: Any | None = None
     items: list[FilterItem] | None = None
+
+    @model_validator(mode="after")
+    def _validate_field_targeting(self) -> FilterItem:
+        if self.field is not None and self.fields is not None:
+            raise ValueError("Cannot specify both 'field' and 'fields' on the same FilterItem.")
+        if self.fields is not None and len(self.fields) == 0:
+            raise ValueError("'fields' cannot be an empty list.")
+        return self
 
 
 class SortItem(BaseModel):
@@ -294,6 +305,35 @@ class SearchEngine:
                     )
                 current_model = rel.mapper.class_
 
+    def _validate_tuple_filter(self, f: FilterItem, restricted: set[str]) -> None:
+        """Validate a composite tuple filter item against model columns and security policies.
+
+        Args:
+            f: The FilterItem defining `fields` for tuple comparison.
+            restricted: Fields restricted in the active security context.
+
+        Raises:
+            ForbiddenError: If any field in the tuple is restricted.
+            ValidationError: If the operator is unsupported for tuple filters or if
+                any field path is invalid or spans across relationships.
+        """
+        if not f.fields:
+            return
+
+        allowed_tuple_ops = ("in", "not_in", "eq", "ne")
+        if f.op not in allowed_tuple_ops:
+            raise ValidationError(
+                message=f"Operator '{f.op}' is not supported for composite 'fields' filters. "
+                f"Allowed operators are: {', '.join(allowed_tuple_ops)}."
+            )
+
+        for field_path in f.fields:
+            if "." in field_path:
+                raise ValidationError(
+                    message=f"Composite 'fields' filter only supports direct model columns, received: '{field_path}'."
+                )
+            self._validate_filter_field(field_path, restricted)
+
     def _validate_filters_recursive(
         self,
         filters: list[FilterItem],
@@ -327,10 +367,14 @@ class SearchEngine:
                         current_depth + 1,
                         max_depth,
                     )
+                elif f.fields:
+                    self._validate_tuple_filter(f, restricted)
                 elif f.field:
                     self._validate_filter_field(f.field, restricted)
             else:
-                if f.field:
+                if f.fields:
+                    self._validate_tuple_filter(f, restricted)
+                elif f.field:
                     self._validate_filter_field(f.field, restricted)
 
     @staticmethod
@@ -346,6 +390,80 @@ class SearchEngine:
         if not isinstance(val, str):
             return str(val)
         return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def _extract_tuple_row(self, entry: Any, fields: list[str]) -> list[Any]:
+        """Extract ordered scalar values from a sequence or mapping for composite filters.
+
+        Args:
+            entry: A sequence of values or dictionary mapping field names to values.
+            fields: Ordered list of target field names.
+
+        Returns:
+            List of raw scalar values ordered according to `fields`.
+
+        Raises:
+            ValidationError: If the entry structure or length does not match `fields`.
+        """
+        if isinstance(entry, dict):
+            missing = [fp for fp in fields if fp not in entry]
+            if missing:
+                raise ValidationError(
+                    message=f"Composite filter entry is missing required fields: {missing}."
+                )
+            return [entry[fp] for fp in fields]
+
+        if isinstance(entry, (list, tuple)):
+            if len(entry) != len(fields):
+                raise ValidationError(
+                    message=f"Composite filter tuple requires {len(fields)} values ({fields}), received {len(entry)}."
+                )
+            return list(entry)
+
+        raise ValidationError(
+            message=f"Composite filter entry must be a list, tuple, or dict matching {fields}."
+        )
+
+    def _build_tuple_expression(self, fields: list[str], op: str, value: Any) -> Any:
+        """Build a composite tuple SQLAlchemy comparison expression.
+
+        Args:
+            fields: Ordered list of model column names.
+            op: Comparison operator ('in', 'not_in', 'eq', 'ne').
+            value: Target tuple value or list of tuple values.
+
+        Returns:
+            A SQLAlchemy binary or tuple comparison expression.
+
+        Raises:
+            ValidationError: If target values are malformed or fail type coercion.
+        """
+        cols = [getattr(self.model, fp) for fp in fields]
+
+        if op in ("in", "not_in"):
+            if not isinstance(value, (list, tuple, set)):
+                raise ValidationError(
+                    message=f"Operator '{op}' with composite fields {fields} requires a list of tuples/mappings."
+                )
+
+            coerced_tuples: list[tuple[Any, ...]] = []
+            for entry in value:
+                raw_row = self._extract_tuple_row(entry, fields)
+                coerced_tuples.append(
+                    tuple(
+                        self._coerce_value(col, val)
+                        for col, val in zip(cols, raw_row, strict=True)
+                    )
+                )
+
+            expr = tuple_(*cols).in_(coerced_tuples)
+            return not_(expr) if op == "not_in" else expr
+
+        raw_row = self._extract_tuple_row(value, fields)
+        coerced_row = [
+            self._coerce_value(col, val) for col, val in zip(cols, raw_row, strict=True)
+        ]
+        expr = and_(*[col == val for col, val in zip(cols, coerced_row, strict=True)])
+        return not_(expr) if op == "ne" else expr
 
     def _get_operator_expression(self, f: FilterItem) -> Any:
         """Translate a single filter block or logical group into a SQLAlchemy comparison expression.
@@ -370,9 +488,15 @@ class SearchEngine:
                 if not sub_exprs:
                     return None
                 return not_(and_(*sub_exprs))
-            elif f.field:
+            if f.fields:
+                expr = self._build_tuple_expression(f.fields, "eq", f.value)
+                return not_(expr)
+            if f.field:
                 expr = self._build_expression_for_field(self.model, f.field, "eq", f.value)
                 return not_(expr) if expr is not None else None
+
+        if f.fields:
+            return self._build_tuple_expression(f.fields, f.op, f.value)
 
         if f.field in self.custom_handlers:
             return self.custom_handlers[f.field](f.value)

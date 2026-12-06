@@ -119,18 +119,16 @@ env/
 """
 
 MODEL_TEMPLATE = """import uuid
-from sqlalchemy import String
 from sqlalchemy.orm import Mapped, mapped_column
 from zcore import Base
 
 class {ModelName}(Base):
     __tablename__ = "{table_name}"
-    
+
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
 """
 
-SCHEMA_TEMPLATE = """import uuid
-from pydantic import ConfigDict
+SCHEMA_TEMPLATE = """from pydantic import ConfigDict
 from zcore import Zchema
 
 class {ModelName}Base(Zchema):
@@ -139,12 +137,10 @@ class {ModelName}Base(Zchema):
 class {ModelName}Create({ModelName}Base):
     pass
 
-class {ModelName}Update({ModelName}Base):
-    pass
+class {ModelName}Update(Zchema):
+    __model__ = "{table_name}"
 
 class {ModelName}Response({ModelName}Base):
-    id: uuid.UUID
-    
     model_config = ConfigDict(from_attributes=True)
 """
 
@@ -152,7 +148,6 @@ REPOSITORY_TEMPLATE = """from sqlalchemy.ext.asyncio import AsyncSession
 from zcore import BaseRepository
 
 from .models import {ModelName}
-from .schemas import {ModelName}Create, {ModelName}Update
 
 class {ModelName}Repository(BaseRepository[{ModelName}]):
     def __init__(self, db: AsyncSession):
@@ -181,7 +176,7 @@ class {ModelName}Router(BaseRouter):
     update_schema = {ModelName}Update
     schema_out = {ModelName}Response
     service = {ModelName}Service
-    
+
     prefix = "/{app_name}"
     tags = ["{ModelName}"]
 
