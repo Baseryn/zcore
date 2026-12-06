@@ -7,15 +7,17 @@ identity simulation, event sandboxing, and zero-boilerplate schema generation.
 
 import asyncio
 import concurrent.futures
+import inspect
 import uuid
 from abc import ABC
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from zcore.config import settings
@@ -31,10 +33,73 @@ from zcore.testing.fixtures import (
     DatabaseRollback,
     DependencyOverride,
     EventDispatcherSandbox,
+    TestDatabaseSandbox,
     UserContext,
     ZTest,
     ZTestFixture,
+    assert_safe_test_db_url,
+    normalize_db_url,
 )
+
+
+def _create_default_partitions(sync_conn: Any, metadata: Any) -> None:
+    """Create fallback partitions for PostgreSQL partitioned tables lacking child partitions.
+
+    Args:
+        sync_conn: Active synchronous SQLAlchemy connection from `AsyncConnection.run_sync`.
+        metadata: SQLAlchemy MetaData containing inspected table definitions.
+    """
+    if sync_conn.dialect.name != "postgresql":
+        return
+
+    preparer = sync_conn.dialect.identifier_preparer
+    has_partition_query = text(
+        "SELECT EXISTS ("
+        "SELECT 1 FROM pg_inherits i "
+        "JOIN pg_class c ON c.oid = i.inhparent "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relname = :table_name "
+        "AND n.nspname = COALESCE(:schema_name, current_schema())"
+        ")"
+    )
+
+    for table in metadata.sorted_tables:
+        pg_opts = table.dialect_options.get("postgresql", {})
+        partition_by = pg_opts.get("partition_by") if isinstance(pg_opts, dict) else None
+        if not partition_by:
+            continue
+
+        has_children = sync_conn.execute(
+            has_partition_query,
+            {"table_name": table.name, "schema_name": table.schema},
+        ).scalar()
+        if has_children:
+            continue
+
+        qualified_parent = (
+            f"{preparer.quote(table.schema)}.{preparer.quote(table.name)}"
+            if table.schema
+            else preparer.quote(table.name)
+        )
+        default_name = f"{table.name[:55]}_default"
+        qualified_child = (
+            f"{preparer.quote(table.schema)}.{preparer.quote(default_name)}"
+            if table.schema
+            else preparer.quote(default_name)
+        )
+
+        is_hash = isinstance(partition_by, str) and partition_by.strip().upper().startswith("HASH")
+        if is_hash:
+            ddl = (
+                f"CREATE TABLE IF NOT EXISTS {qualified_child} "
+                f"PARTITION OF {qualified_parent} FOR VALUES WITH (MODULUS 1, REMAINDER 0)"
+            )
+        else:
+            ddl = (
+                f"CREATE TABLE IF NOT EXISTS {qualified_child} "
+                f"PARTITION OF {qualified_parent} DEFAULT"
+            )
+        sync_conn.execute(text(ddl))
 
 
 def setup_test_database(
@@ -42,35 +107,81 @@ def setup_test_database(
     db_url: str | None = None,
     engine: AsyncEngine | None = None,
     drop_first: bool = True,
+    auto_create_default_partitions: bool = True,
+    post_create_ddl: str | Sequence[str] | Callable[[Any], Any] | None = None,
+    allow_non_test_db: bool = False,
 ) -> None:
     """Synchronously create or recreate test database tables across any execution context.
 
     Automatically detects running event loops and executes table schema creation safely
-    to support Pytest session-level setup fixtures with zero boilerplate.
+    to support Pytest session-level setup fixtures with zero boilerplate. Ensures `db_manager`
+    switches to the target test database URL if previously bound to a primary database,
+    supports custom post-creation DDL hooks, and automatically creates default partitions
+    for PostgreSQL partitioned tables.
 
     Args:
         metadata: SQLAlchemy MetaData instance containing model tables. Defaults to Base.metadata.
         db_url: Database connection URI. Defaults to Settings.DATABASE_TEST_URL.
         engine: Pre-constructed AsyncEngine instance.
         drop_first: If True, purges existing tables before recreation. Defaults to True.
+        auto_create_default_partitions: If True, automatically creates a fallback partition
+            for any PostgreSQL partitioned table without existing child partitions.
+            Defaults to True.
+        post_create_ddl: Optional raw SQL statement, sequence of SQL statements, or sync/async
+            callable receiving the connection to execute custom DDL after `create_all`.
+            Defaults to None.
+        allow_non_test_db: If True, permits running against `DATABASE_URL` when `engine` is None.
+            Defaults to False.
     """
     target_metadata = metadata or Base.metadata
     target_url = db_url or getattr(
         settings, "DATABASE_TEST_URL", "sqlite+aiosqlite:///zcore_test.db"
     )
 
+    if engine is None:
+        assert_safe_test_db_url(target_url, allow_non_test_db=allow_non_test_db)
+
     async def _recreate() -> None:
         target_engine = engine
         if target_engine is None:
-            if not getattr(db_manager, "_engine", None):
+            current_engine = getattr(db_manager, "_engine", None)
+            if (
+                current_engine is None
+                or normalize_db_url(current_engine.url) != normalize_db_url(target_url)
+            ):
+                if current_engine is not None:
+                    await db_manager.close()
                 db_manager.init_app(db_url=target_url)
             target_engine = db_manager._engine
 
         if target_engine is not None:
-            async with target_engine.begin() as conn:
-                if drop_first:
-                    await conn.run_sync(target_metadata.drop_all)
-                await conn.run_sync(target_metadata.create_all)
+            try:
+                async with target_engine.begin() as conn:
+                    if drop_first:
+                        await conn.run_sync(target_metadata.drop_all)
+                    await conn.run_sync(target_metadata.create_all)
+
+                    if post_create_ddl is not None:
+                        if callable(post_create_ddl):
+                            if inspect.iscoroutinefunction(post_create_ddl):
+                                await post_create_ddl(conn)
+                            else:
+                                await conn.run_sync(post_create_ddl)
+                        else:
+                            ddl_statements = (
+                                [post_create_ddl]
+                                if isinstance(post_create_ddl, str)
+                                else post_create_ddl
+                            )
+                            for ddl_stmt in ddl_statements:
+                                if ddl_stmt and ddl_stmt.strip():
+                                    await conn.execute(text(ddl_stmt))
+
+                    if auto_create_default_partitions:
+                        await conn.run_sync(_create_default_partitions, target_metadata)
+            finally:
+                if engine is None and ":memory:" not in normalize_db_url(target_url):
+                    await target_engine.dispose()
 
     try:
         loop = asyncio.get_running_loop()
@@ -87,8 +198,9 @@ def setup_test_database(
 class ZTestClient:
     """Asynchronous test client coordinating database transactions, context, and dependencies.
 
-    Enables testing of native ZCore or vanilla FastAPI applications with automated rollback
-    protection, authentication mocking, and event sandboxing.
+    Enables testing of native ZCore or vanilla FastAPI applications with isolated test
+    database sandboxing, automated rollback protection, authentication mocking, and event
+    sandboxing.
     """
 
     def __init__(
@@ -99,6 +211,8 @@ class ZTestClient:
         is_superuser: bool = False,
         use_db: bool = True,
         engine: AsyncEngine | None = None,
+        db_url: str | None = None,
+        allow_non_test_db: bool = False,
         db_dependency: Any | Sequence[Any] | None = None,
         user_dependency: Any | Sequence[Any] | None = None,
         user_model: type[BaseModel] | None = None,
@@ -114,6 +228,10 @@ class ZTestClient:
             is_superuser: Boolean indicating whether superuser privileges are active.
             use_db: If True, wraps executions within transactional rollback savepoints.
             engine: Custom AsyncEngine instance to use instead of the global database manager.
+            db_url: Explicit test database URL used when `engine` is None. Defaults to
+                `Settings.DATABASE_TEST_URL`.
+            allow_non_test_db: If True, allows running tests against `DATABASE_URL`.
+                Defaults to False.
             db_dependency: Single or sequence of database session dependencies to override.
             user_dependency: Single or sequence of custom authentication dependencies to override.
             user_model: Custom Pydantic model class to validate and instantiate the mock user.
@@ -126,8 +244,17 @@ class ZTestClient:
         fixtures: list[ZTestFixture] = [
             ContainerSandbox(),
             EventDispatcherSandbox(),
-            AppLifespan(app),
         ]
+
+        if use_db and engine is None:
+            fixtures.append(
+                TestDatabaseSandbox(
+                    db_url=db_url,
+                    allow_non_test_db=allow_non_test_db,
+                )
+            )
+
+        fixtures.append(AppLifespan(app))
 
         if use_db:
             fixtures.append(
@@ -222,6 +349,8 @@ class BaseZTest(ABC):
     is_superuser: bool = False
     scopes: list[str] | None = None
     engine: AsyncEngine | None = None
+    db_url: str | None = None
+    allow_non_test_db: bool = False
     db_dependency: Any | Sequence[Any] | None = None
     user_dependency: Any | Sequence[Any] | None = None
     user_model: type[BaseModel] | None = None
@@ -238,6 +367,8 @@ class BaseZTest(ABC):
             scopes=self.scopes,
             is_superuser=self.is_superuser,
             engine=self.engine,
+            db_url=self.db_url,
+            allow_non_test_db=self.allow_non_test_db,
             db_dependency=self.db_dependency,
             user_dependency=self.user_dependency,
             user_model=self.user_model,
