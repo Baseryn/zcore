@@ -18,6 +18,7 @@ from sqlalchemy.orm.interfaces import ExecutableOption
 
 from zcore.db.pagination import CursorPagination, CursorParams, PageNumberPagination
 from zcore.db.setup import Base
+from zcore.db.utils import coerce_column_value
 from zcore.utils.timezone import now
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ class AbstractRepository(Generic[ModelType]):
         db: The active asynchronous database session.
         model: The SQLAlchemy model class bound to the repository instance.
         pks: Tuple of primary key column representations of the bound model.
+        pk_keys: Tuple of primary key ORM attribute keys.
         pk_names: Tuple of primary key column names.
         is_composite_pk: Flag indicating if the model has a composite primary key.
     """
@@ -43,6 +45,7 @@ class AbstractRepository(Generic[ModelType]):
     db: AsyncSession
     model: type[ModelType]
     pks: tuple[Any, ...]
+    pk_keys: tuple[str, ...]
     pk_names: tuple[str, ...]
     is_composite_pk: bool
     _cursor_field: str | None = None
@@ -51,19 +54,42 @@ class AbstractRepository(Generic[ModelType]):
     def pk(self) -> Any:
         """Convenience property for single primary key models.
 
+        Returns:
+            The SQLAlchemy primary key column representation.
+
         Raises:
             AttributeError: If accessed on a composite primary key model.
         """
         if self.is_composite_pk:
             raise AttributeError(
-                f"Model '{self.model.__name__}' has a composite primary key {self.pk_names}. "
+                f"Model '{self.model.__name__}' has a composite primary key {self.pk_keys}. "
                 "Access 'self.pks' instead of 'self.pk'."
             )
         return self.pks[0]
 
     @property
+    def pk_key(self) -> str:
+        """Convenience property for single primary key ORM attribute key.
+
+        Returns:
+            The Python ORM attribute key name of the primary key column.
+
+        Raises:
+            AttributeError: If accessed on a composite primary key model.
+        """
+        if self.is_composite_pk:
+            raise AttributeError(
+                f"Model '{self.model.__name__}' has a composite primary key {self.pk_keys}. "
+                "Access 'self.pk_keys' instead of 'self.pk_key'."
+            )
+        return self.pk_keys[0]
+
+    @property
     def pk_name(self) -> str:
-        """Convenience property for single primary key column name.
+        """Convenience property for single primary key database column name.
+
+        Returns:
+            The physical database column name of the primary key.
 
         Raises:
             AttributeError: If accessed on a composite primary key model.
@@ -77,10 +103,10 @@ class AbstractRepository(Generic[ModelType]):
 
     @property
     def cursor_field(self) -> str:
-        """Resolve the default cursor coordinate field.
+        """Resolve the default cursor coordinate field (ORM attribute key).
 
         Returns:
-            The explicitly configured cursor field or the single primary key column name.
+            The explicitly configured cursor field or the single primary key ORM attribute key.
 
         Raises:
             AttributeError: If invoked on a composite model without an explicit cursor field.
@@ -90,11 +116,11 @@ class AbstractRepository(Generic[ModelType]):
 
         if self.is_composite_pk:
             raise AttributeError(
-                f"Model '{self.model.__name__}' has a composite primary key {self.pk_names}. "
+                f"Model '{self.model.__name__}' has a composite primary key {self.pk_keys}. "
                 "Explicitly set 'self.cursor_field' on the repository or provide sorting criteria in requests."
             )
 
-        return self.pk_names[0]
+        return self.pk_keys[0]
 
     @cursor_field.setter
     def cursor_field(self, value: str | None) -> None:
@@ -132,58 +158,99 @@ class AbstractRepository(Generic[ModelType]):
             query = query.filter_by(**filters)
         return query
 
+    def _normalize_pk_value(self, target: Any) -> Any:
+        """Extract and type-coerce a single or composite primary key from any supported target.
+
+        Args:
+            target: Model instance, dict mapping column keys/names to values,
+                tuple/list of values, or a scalar primary key.
+
+        Returns:
+            A coerced scalar value for single primary key models, or a tuple of coerced
+            values ordered by `self.pks` for composite primary key models.
+
+        Raises:
+            ValueError: If target values do not conform to expected primary key structures.
+            ValidationError: If type coercion fails for any primary key component.
+        """
+        if not self.is_composite_pk:
+            col = self.pks[0]
+            if isinstance(target, self.model):
+                raw_val = getattr(target, col.key)
+            elif isinstance(target, dict):
+                if col.key in target:
+                    raw_val = target[col.key]
+                elif col.name in target:
+                    raw_val = target[col.name]
+                else:
+                    raise ValueError(
+                        f"Missing required primary key '{col.key}' in mapping for '{self.model.__name__}'."
+                    )
+            elif isinstance(target, (tuple, list)):
+                if len(target) != 1:
+                    raise ValueError(
+                        f"Single primary key sequence for '{self.model.__name__}' requires "
+                        f"1 value ({col.key}), received {len(target)}."
+                    )
+                raw_val = target[0]
+            else:
+                raw_val = target
+
+            return coerce_column_value(col, raw_val)
+
+        if isinstance(target, self.model):
+            raw_values = tuple(getattr(target, col.key) for col in self.pks)
+        elif isinstance(target, dict):
+            extracted: list[Any] = []
+            missing: list[str] = []
+            for col in self.pks:
+                if col.key in target:
+                    extracted.append(target[col.key])
+                elif col.name in target:
+                    extracted.append(target[col.name])
+                else:
+                    missing.append(col.key)
+            if missing:
+                raise ValueError(
+                    f"Incomplete composite primary key mapping for '{self.model.__name__}'. "
+                    f"Missing required key fields: {missing}"
+                )
+            raw_values = tuple(extracted)
+        elif isinstance(target, (tuple, list)):
+            if len(target) != len(self.pks):
+                raise ValueError(
+                    f"Composite primary key tuple for '{self.model.__name__}' requires "
+                    f"{len(self.pks)} values ({self.pk_keys}), received {len(target)}."
+                )
+            raw_values = tuple(target)
+        else:
+            raise ValueError(
+                f"Model '{self.model.__name__}' has composite primary keys {self.pk_keys}. "
+                f"Target lookup must be a model instance, mapping, or tuple/list, received scalar: {target!r}"
+            )
+
+        return tuple(
+            coerce_column_value(col, val) for col, val in zip(self.pks, raw_values, strict=True)
+        )
+
     def _build_pk_condition(self, target: Any) -> Any:
         """Build equality filter condition for single or composite primary key target.
 
         Args:
-            target: Model instance, dict mapping column names to values, tuple/list of values, or scalar.
+            target: Model instance, dict mapping column keys/names to values,
+                tuple/list of values, or scalar.
 
         Returns:
             SQLAlchemy binary expression or compound `and_` expression matching target primary key.
 
         Raises:
             ValueError: If target values do not conform to expected primary key structures.
+            ValidationError: If type coercion fails for any primary key component.
         """
-        if isinstance(target, self.model):
-            return and_(*[col == getattr(target, col.key) for col in self.pks])
-
-        if isinstance(target, dict):
-            if self.is_composite_pk:
-                missing = [
-                    col.key for col in self.pks if col.key not in target and col.name not in target
-                ]
-                if missing:
-                    raise ValueError(
-                        f"Incomplete composite primary key mapping for '{self.model.__name__}'. "
-                        f"Missing required key fields: {missing}"
-                    )
-                return and_(*[col == target.get(col.key, target.get(col.name)) for col in self.pks])
-
-            if self.pk_names[0] in target:
-                return self.pks[0] == target[self.pk_names[0]]
-            if self.pks[0].key in target:
-                return self.pks[0] == target[self.pks[0].key]
-            raise ValueError(
-                f"Missing required primary key '{self.pk_names[0]}' in mapping for '{self.model.__name__}'."
-            )
-
-        if isinstance(target, (tuple, list)):
-            if self.is_composite_pk:
-                if len(target) != len(self.pks):
-                    raise ValueError(
-                        f"Composite primary key tuple for '{self.model.__name__}' requires "
-                        f"{len(self.pks)} values ({self.pk_names}), received {len(target)}."
-                    )
-                return and_(*[col == val for col, val in zip(self.pks, target, strict=True)])
-            return self.pks[0] == target[0]
-
-        if self.is_composite_pk:
-            raise ValueError(
-                f"Model '{self.model.__name__}' has composite primary keys {self.pk_names}. "
-                f"Target lookup must be a model instance, mapping, or tuple/list, received scalar: {target!r}"
-            )
-
-        return self.pks[0] == target
+        normalized = self._normalize_pk_value(target)
+        if not self.is_composite_pk:
+            return self.pks[0] == normalized
+        return and_(*[col == val for col, val in zip(self.pks, normalized, strict=True)])
 
     def _build_ids_condition(self, ids: Sequence[Any]) -> Any:
         """Construct matching expression for sequences of scalar or composite primary keys.
@@ -196,50 +263,12 @@ class AbstractRepository(Generic[ModelType]):
 
         Raises:
             ValueError: If items in ids do not conform to the model's primary key signature.
+            ValidationError: If type coercion fails for any primary key component.
         """
+        normalized = [self._normalize_pk_value(item) for item in ids]
         if not self.is_composite_pk:
-            normalized_scalars = [
-                getattr(item, self.pks[0].key)
-                if isinstance(item, self.model)
-                else item.get(self.pk_names[0], item.get(self.pks[0].key))
-                if isinstance(item, dict)
-                else item[0]
-                if isinstance(item, (tuple, list))
-                else item
-                for item in ids
-            ]
-            return self.pks[0].in_(normalized_scalars)
-
-        normalized_tuples = []
-        for item in ids:
-            if isinstance(item, self.model):
-                normalized_tuples.append(tuple(getattr(item, col.key) for col in self.pks))
-            elif isinstance(item, dict):
-                missing = [
-                    col.key for col in self.pks if col.key not in item and col.name not in item
-                ]
-                if missing:
-                    raise ValueError(
-                        f"Incomplete composite key item in batch for '{self.model.__name__}'. "
-                        f"Missing required fields: {missing}"
-                    )
-                normalized_tuples.append(
-                    tuple(item.get(col.key, item.get(col.name)) for col in self.pks)
-                )
-            elif isinstance(item, (tuple, list)):
-                if len(item) != len(self.pks):
-                    raise ValueError(
-                        f"Composite primary key item requires {len(self.pks)} values ({self.pk_names}), "
-                        f"received {len(item)}: {item}."
-                    )
-                normalized_tuples.append(tuple(item))
-            else:
-                raise ValueError(
-                    f"Model '{self.model.__name__}' has composite primary keys {self.pk_names}. "
-                    f"Batch items must be tuples, dicts, or model instances, received scalar: {item!r}"
-                )
-
-        return tuple_(*self.pks).in_(normalized_tuples)
+            return self.pks[0].in_(normalized)
+        return tuple_(*self.pks).in_(normalized)
 
     def _supports_soft_delete(self) -> bool:
         """Determine whether the underlying model supports soft deletion.
@@ -488,12 +517,17 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         partial: bool = False,
         refresh: bool = False,
     ) -> Sequence[ModelType]:
-        """Bulk update multiple database records supporting single or composite keys.
+        """Bulk update multiple scoped database records supporting single or composite keys.
+
+        Fetches matching records through `_get_base_query` (respecting soft-delete and custom
+        `scope_query` filters), applies partial or full schema updates cleanly per instance,
+        and flushes changes within the active transaction.
 
         Args:
             data: A mapping of model instances, scalar keys, tuples, or dicts to their update schemas.
             partial: If True, ignores unset schema fields. Defaults to False.
-            refresh: Parameter maintained for interface consistency. Defaults to False.
+            refresh: If True, executes an explicit database refresh on each updated record.
+                Defaults to False.
 
         Returns:
             A sequence containing the updated database model instances.
@@ -501,63 +535,39 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if not data:
             return []
 
-        payloads = []
-        target_ids = []
-        for key, schema in data.items():
-            row_payload = schema.model_dump(exclude_unset=partial)
-            if isinstance(key, self.model):
-                target_id = (
-                    tuple(getattr(key, col.key) for col in self.pks)
-                    if self.is_composite_pk
-                    else getattr(key, self.pk_names[0])
-                )
-                for col in self.pks:
-                    row_payload[col.key] = getattr(key, col.key)
-            elif isinstance(key, dict):
-                if self.is_composite_pk:
-                    missing = [
-                        col.key for col in self.pks if col.key not in key and col.name not in key
-                    ]
-                    if missing:
-                        raise ValueError(
-                            f"Incomplete composite primary key mapping in update_multi for '{self.model.__name__}'. "
-                            f"Missing fields: {missing}"
-                        )
-                    target_id = tuple(key.get(col.key, key.get(col.name)) for col in self.pks)
-                    for col in self.pks:
-                        row_payload[col.key] = key.get(col.key, key.get(col.name))
-                else:
-                    pk_k = self.pk_names[0] if self.pk_names[0] in key else self.pks[0].key
-                    target_id = key.get(pk_k)
-                    row_payload[self.pk_names[0]] = target_id
-            elif isinstance(key, (tuple, list)) and self.is_composite_pk:
-                if len(key) != len(self.pks):
-                    raise ValueError(
-                        f"Composite primary key tuple in update_multi requires {len(self.pks)} values ({self.pk_names}), "
-                        f"received {len(key)}."
-                    )
-                target_id = tuple(key)
-                for col, val in zip(self.pks, key, strict=True):
-                    row_payload[col.key] = val
-            else:
-                if self.is_composite_pk:
-                    raise ValueError(
-                        f"Model '{self.model.__name__}' has composite primary keys {self.pk_names}. "
-                        f"Update target must be a tuple, dict, or model instance, received scalar: {key!r}"
-                    )
-                target_id = key
-                row_payload[self.pk_names[0]] = key
+        normalized_entries: list[tuple[Any, BaseModel]] = [
+            (self._normalize_pk_value(key), schema) for key, schema in data.items()
+        ]
+        target_ids = [pk_val for pk_val, _ in normalized_entries]
 
-            target_ids.append(target_id)
-            payloads.append(row_payload)
+        existing_records = await self.get_by_ids(ids=target_ids)
+        if not existing_records:
+            return []
 
-        await self.db.execute(
-            update(self.model),
-            payloads,
-        )
+        record_map = {self._normalize_pk_value(rec): rec for rec in existing_records}
+        updated_map: dict[Any, ModelType] = {}
+
+        for pk_val, schema in normalized_entries:
+            record = record_map.get(pk_val)
+            if record is None:
+                continue
+
+            update_data = schema.model_dump(exclude_unset=partial)
+            for field, value in update_data.items():
+                setattr(record, field, value)
+            updated_map[pk_val] = record
+
+        if not updated_map:
+            return []
+
         await self.db.flush()
 
-        return await self.get_by_ids(ids=target_ids)
+        updated_records = list(updated_map.values())
+        if refresh:
+            for record in updated_records:
+                await self.db.refresh(record)
+
+        return updated_records
 
     async def delete(self, target: ModelType | Any, force: bool = False) -> ModelType | None:
         """Delete a single record supporting single and composite primary keys.
@@ -782,6 +792,7 @@ class BaseRepository(
         self.db = db
         mapper = inspect(self.model)
         self.pks = tuple(mapper.primary_key)
+        self.pk_keys = tuple(col.key for col in self.pks)
         self.pk_names = tuple(col.name for col in self.pks)
         self.is_composite_pk = len(self.pks) > 1
         self._cursor_field = None

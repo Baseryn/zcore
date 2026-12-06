@@ -9,9 +9,7 @@ advanced boolean grouping and inverted filter operations.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Callable
-from datetime import date, datetime
 from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, model_validator
@@ -22,6 +20,7 @@ from sqlalchemy.sql import Select
 from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.setup import Base
+from zcore.db.utils import coerce_column_value
 from zcore.exceptions.base import ForbiddenError, ValidationError
 
 ModelType = TypeVar("ModelType", bound=Base)
@@ -443,37 +442,7 @@ class SearchEngine:
         if isinstance(value, (list, tuple, set)):
             return [self._coerce_value(col, v) for v in value]
 
-        try:
-            python_type = getattr(col.type, "python_type", None)
-        except (NotImplementedError, AttributeError):
-            python_type = None
-
-        if python_type is None:
-            return value
-
-        try:
-            if python_type is date and isinstance(value, str):
-                return date.fromisoformat(value.split("T")[0])
-
-            if python_type is datetime and isinstance(value, str):
-                return datetime.fromisoformat(value)
-
-            if python_type is uuid.UUID and isinstance(value, str):
-                return uuid.UUID(value)
-
-            if python_type is bool and isinstance(value, str):
-                return value.lower() in ("true", "1", "yes", "t", "y")
-
-            if python_type in (int, float) and isinstance(value, str):
-                return python_type(value)
-
-        except (ValueError, TypeError) as e:
-            col_name = getattr(col, "key", str(col))
-            raise ValidationError(
-                message=f"Invalid value '{value}' for column '{col_name}': failed to coerce to {python_type.__name__}."
-            ) from e
-
-        return value
+        return coerce_column_value(col, value)
 
     def _compare_column(self, col: Any, op: str, value: Any) -> Any:
         """Build database comparison clauses matching standard and inverted operators.
