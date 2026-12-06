@@ -299,6 +299,28 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
         result = await self.db.execute(query)
         return result.first() is not None
 
+    async def exist_by_pk(self, target: ModelType | Any, include_deleted: bool = False) -> bool:
+        """Check if a record matching the single or composite primary key target exists.
+
+        Args:
+            target: Model instance, scalar key, tuple/list of composite key values,
+                or mapping of key fields to values.
+            include_deleted: If True, bypasses `scope_query` (e.g. soft-delete filtering)
+                during lookup. Defaults to False.
+
+        Returns:
+            True if a matching record exists, False otherwise.
+        """
+        condition = self._build_pk_condition(target)
+        query = select(*self.pks).where(condition)
+        if not include_deleted:
+            scoper = getattr(self.model, "scope_query", None)
+            if scoper:
+                query = scoper(query)
+        query = query.limit(1)
+        result = await self.db.execute(query)
+        return result.first() is not None
+
     async def get(
         self,
         *criterion: Any,
@@ -326,7 +348,7 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
         result = await self.db.execute(query)
         return result.scalars().first()
 
-    async def get_by_id(
+    async def get_by_pk(
         self,
         target: ModelType | Any,
         fields: list[Any] | None = None,
@@ -347,24 +369,28 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
             The retrieved model instance, or None if no matching record is found.
         """
         condition = self._build_pk_condition(target)
-        query = select(self.model).where(condition) if include_deleted else self._get_base_query().where(condition)
+        query = (
+            select(self.model).where(condition)
+            if include_deleted
+            else self._get_base_query().where(condition)
+        )
         if fields:
             query = query.options(load_only(*fields))
         if options:
             query = query.options(*options) if isinstance(options, list) else query.options(options)
         result = await self.db.execute(query)
         return result.scalars().first()
-    
+
     async def get_by_ids(
         self,
-        ids: list[Any],
+        ids: Sequence[Any],
         fields: list[Any] | None = None,
         options: list[ExecutableOption] | None = None,
     ) -> Sequence[ModelType]:
-        """Fetch a sequence of records matching a list of primary keys.
+        """Fetch a sequence of records matching a sequence of primary keys.
 
         Args:
-            ids: A list of scalar primary keys or composite key tuples/mappings.
+            ids: A sequence of scalar primary keys or composite key tuples/mappings.
             fields: Specific entity fields to selectively load. Defaults to None.
             options: Additional SQLAlchemy executable options. Defaults to None.
 
@@ -522,8 +548,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            condition = self._build_pk_condition(target)
-            record = await self.get(condition)
+            record = await self.get_by_pk(target)
             if not record:
                 return None
 
@@ -606,7 +631,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            record = await self.get_by_id(target, include_deleted=force)
+            record = await self.get_by_pk(target, include_deleted=force)
             if not record:
                 return None
 
@@ -620,11 +645,11 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         await self.db.flush()
         return record
 
-    async def delete_multi(self, ids: list[Any], force: bool = False) -> Sequence[ModelType]:
+    async def delete_multi(self, ids: Sequence[Any], force: bool = False) -> Sequence[ModelType]:
         """Delete multiple records by primary keys supporting single and composite entities.
 
         Args:
-            ids: List of primary keys, composite tuples, mappings, or model instances.
+            ids: Sequence of primary keys, composite tuples, mappings, or model instances.
             force: If True, executes permanent physical hard deletions. Defaults to False.
 
         Returns:
@@ -671,6 +696,8 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
                 stmt = delete(self.model).where(ids_condition)
                 await self.db.execute(stmt)
                 await self.db.flush()
+                for record in records:
+                    self.db.expunge(record)
             return records
 
     async def restore(self, target: ModelType | Any) -> ModelType | None:
@@ -688,7 +715,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            record = await self.get_by_id(target, include_deleted=True)
+            record = await self.get_by_pk(target, include_deleted=True)
             if not record:
                 return None
 
@@ -697,11 +724,11 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         await self.db.refresh(record)
         return record
 
-    async def restore_multi(self, ids: list[Any]) -> Sequence[ModelType]:
+    async def restore_multi(self, ids: Sequence[Any]) -> Sequence[ModelType]:
         """Restore multiple soft-deleted records supporting single and composite entities.
 
         Args:
-            ids: List of primary keys, composite tuples, mappings, or model instances.
+            ids: Sequence of primary keys, composite tuples, mappings, or model instances.
 
         Returns:
             A sequence of restored database model instances.
@@ -775,11 +802,15 @@ class SearchRepositoryMixin(AbstractRepository[ModelType]):
             return result.scalars().all()
 
         if isinstance(pagination, CursorParams):
-            primary_sort = search_in.sort[0] if search_in.sort else None
-            sort_field = pagination.cursor_field or (
-                primary_sort.field if primary_sort else self.cursor_field
-            )
-            sort_order = pagination.order or (primary_sort.order if primary_sort else "desc")
+            if pagination.cursor_field:
+                sort_field: str | None = pagination.cursor_field
+                sort_order = pagination.order or "desc"
+            elif search_in.sort:
+                sort_field = None
+                sort_order = pagination.order or search_in.sort[0].order
+            else:
+                sort_field = self.cursor_field
+                sort_order = pagination.order or "desc"
             paginator = CursorPagination(cursor_field=sort_field, order=sort_order)
         else:
             paginator = PageNumberPagination()

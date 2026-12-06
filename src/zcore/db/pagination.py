@@ -17,7 +17,7 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, func, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import Select
+from sqlalchemy.sql import Select, operators
 
 from zcore.config import settings
 from zcore.db.utils import coerce_column_value
@@ -244,7 +244,8 @@ class CursorPagination(BasePagination[T]):
 
         Args:
             cursor_field: The model field key used to coordinate position boundaries.
-                If None, dynamically defaults to the model's inspected primary key(s).
+                If None, preserves existing query ordering or defaults to the model's
+                inspected primary key(s).
             order: The sorting order ('asc' or 'desc'). Defaults to "desc".
         """
         self.cursor_field = cursor_field
@@ -274,32 +275,50 @@ class CursorPagination(BasePagination[T]):
         last_item: Any,
         cursor_field: str | None,
         pk_cols: tuple[Any, ...],
+        keyset_specs: list[tuple[Any, str]],
     ) -> str:
         """Serialize and encode an entity's coordinate parameters to base64.
 
         Args:
             last_item: The boundary database model record to serialize.
-            cursor_field: The resolved coordinate field key, or None for pure PK keyset mode.
+            cursor_field: The resolved coordinate field key, or None.
             pk_cols: Inspected SQLAlchemy primary key columns of the entity.
+            keyset_specs: Ordered sequence of `(column_attr, direction)` tuples used for keyset.
 
         Returns:
             A base64 encoded URL-safe string representation of the cursor coordinate payload.
         """
-        value = (
-            self._serialize_cursor_value(getattr(last_item, cursor_field, None))
-            if cursor_field is not None
-            else None
+        pk_keys_set = {col.key for col in pk_cols}
+        is_simple_single_pk = (
+            len(pk_cols) == 1
+            and len(keyset_specs) <= 2
+            and all(col.key == pk_cols[0].key or col.key == cursor_field for col, _ in keyset_specs)
         )
 
-        if len(pk_cols) == 1:
-            pk_payload: Any = str(getattr(last_item, pk_cols[0].key, ""))
+        if is_simple_single_pk:
+            coord_key = cursor_field or pk_cols[0].key
+            payload: dict[str, Any] = {
+                "value": self._serialize_cursor_value(getattr(last_item, coord_key, None)),
+                "pk": str(getattr(last_item, pk_cols[0].key, "")),
+            }
         else:
-            pk_payload = {
+            pks_payload = {
                 col.key: self._serialize_cursor_value(getattr(last_item, col.key, None))
                 for col in pk_cols
             }
-
-        payload = {"value": value, "pk": pk_payload}
+            extra_values = {
+                col.key: self._serialize_cursor_value(getattr(last_item, col.key, None))
+                for col, _ in keyset_specs
+                if col.key not in pk_keys_set
+            }
+            value = (
+                self._serialize_cursor_value(getattr(last_item, cursor_field, None))
+                if cursor_field is not None
+                else None
+            )
+            payload = {"value": value, "pks": pks_payload}
+            if extra_values:
+                payload["values"] = extra_values
 
         json_str = json_dumps(payload)
         encoded = base64.urlsafe_b64encode(json_str.encode()).decode()
@@ -312,7 +331,7 @@ class CursorPagination(BasePagination[T]):
             cursor_str: The base64 URL-safe cursor string value.
 
         Returns:
-            A dictionary containing parsed "value" and "pk" fields, or None if empty.
+            A dictionary containing parsed cursor coordinate payloads, or None if empty.
 
         Raises:
             ValidationError: If the cursor payload is malformed or invalid.
@@ -327,10 +346,10 @@ class CursorPagination(BasePagination[T]):
             if not isinstance(decoded_dict, dict) or "value" not in decoded_dict:
                 raise ValidationError(message="Malformed cursor parameter provided.")
 
-            if "pk" not in decoded_dict and "id" in decoded_dict:
+            if "pks" not in decoded_dict and "pk" not in decoded_dict and "id" in decoded_dict:
                 decoded_dict["pk"] = decoded_dict["id"]
 
-            if "pk" not in decoded_dict:
+            if "pks" not in decoded_dict and "pk" not in decoded_dict:
                 raise ValidationError(message="Malformed cursor parameter provided.")
 
             return decoded_dict
@@ -343,6 +362,9 @@ class CursorPagination(BasePagination[T]):
         self, session: AsyncSession, query: Select, params: CursorParams, model: Any
     ) -> PaginatedResult[T]:
         """Paginate results using encoded keyset cursors for single or composite primary keys.
+
+        Preserves existing multi-column query ordering when no conflicting cursor field is
+        requested and appends primary key columns as deterministic tie-breakers.
 
         Args:
             session: The active asynchronous database session.
@@ -364,10 +386,7 @@ class CursorPagination(BasePagination[T]):
         mapper = inspect(model)
         pk_cols = tuple(mapper.primary_key)
         pk_keys = tuple(col.key for col in pk_cols)
-
-        effective_cursor_field = params.cursor_field or self.cursor_field
-        if effective_cursor_field is None and len(pk_cols) == 1:
-            effective_cursor_field = pk_keys[0]
+        valid_columns = {col.key for col in mapper.columns}
 
         effective_order = (params.order or self.order or "desc").lower()
         if effective_order not in ("asc", "desc"):
@@ -375,22 +394,50 @@ class CursorPagination(BasePagination[T]):
                 message=f"Invalid cursor order: '{effective_order}'. Expected 'asc' or 'desc'."
             )
 
-        valid_columns = {col.key for col in mapper.columns}
+        existing_specs: list[tuple[Any, str]] = []
+        existing_seen_keys: set[str] = set()
+        for clause in getattr(query, "_order_by_clauses", ()):
+            modifier = getattr(clause, "modifier", None)
+            direction = "desc" if modifier is operators.desc_op else "asc"
+            elem = getattr(clause, "element", clause)
+            elem_key = getattr(elem, "key", None)
+            if elem_key and elem_key in valid_columns and elem_key not in existing_seen_keys:
+                existing_specs.append((getattr(model, elem_key), direction))
+                existing_seen_keys.add(elem_key)
+
+        effective_cursor_field = params.cursor_field or self.cursor_field
         if effective_cursor_field is not None and effective_cursor_field not in valid_columns:
             raise ValidationError(
                 message=f"Invalid cursor field: '{effective_cursor_field}' on {model.__name__}"
             )
 
-        if effective_cursor_field is None:
-            keyset_cols = [getattr(model, col.key) for col in pk_cols]
+        if effective_cursor_field is not None:
+            if existing_specs and existing_specs[0][0].key == effective_cursor_field:
+                keyset_specs = list(existing_specs)
+                for col in pk_cols:
+                    if col.key not in existing_seen_keys:
+                        keyset_specs.append((getattr(model, col.key), effective_order))
+            else:
+                cursor_attr = getattr(model, effective_cursor_field)
+                keyset_specs = [(cursor_attr, effective_order)] + [
+                    (getattr(model, col.key), effective_order)
+                    for col in pk_cols
+                    if col.key != effective_cursor_field
+                ]
+        elif existing_specs:
+            keyset_specs = list(existing_specs)
+            for col in pk_cols:
+                if col.key not in existing_seen_keys:
+                    keyset_specs.append((getattr(model, col.key), effective_order))
         else:
-            cursor_attr = getattr(model, effective_cursor_field)
-            keyset_cols = [cursor_attr] + [
-                getattr(model, col.key) for col in pk_cols if col.key != effective_cursor_field
-            ]
+            if len(pk_cols) == 1:
+                effective_cursor_field = pk_keys[0]
+            keyset_specs = [(getattr(model, col.key), effective_order) for col in pk_cols]
 
         if cursor_data:
-            raw_pk = cursor_data["pk"]
+            raw_pk = cursor_data["pks"] if "pks" in cursor_data else cursor_data.get("pk")
+            if raw_pk is None:
+                raise ValidationError(message="Malformed cursor parameter provided.")
 
             if len(pk_cols) == 1:
                 if isinstance(raw_pk, dict):
@@ -416,31 +463,42 @@ class CursorPagination(BasePagination[T]):
                     else:
                         raise ValidationError(message="Malformed cursor parameter provided.")
 
+            raw_extra_values = cursor_data.get("values")
+            extra_values_map = raw_extra_values if isinstance(raw_extra_values, dict) else {}
+
             keyset_vals: list[Any] = []
-            for idx, k_col in enumerate(keyset_cols):
-                if effective_cursor_field is not None and idx == 0:
+            for idx, (k_col, _) in enumerate(keyset_specs):
+                if k_col.key in extra_values_map:
+                    raw_val = extra_values_map[k_col.key]
+                elif effective_cursor_field is not None and idx == 0:
                     raw_val = (
                         raw_pk_map[k_col.key]
                         if k_col.key in raw_pk_map and cursor_data["value"] is None
                         else cursor_data["value"]
                     )
-                else:
+                elif k_col.key in raw_pk_map:
                     raw_val = raw_pk_map[k_col.key]
+                elif idx == 0:
+                    raw_val = cursor_data["value"]
+                else:
+                    raise ValidationError(message="Malformed cursor parameter provided.")
                 keyset_vals.append(coerce_column_value(k_col, raw_val))
 
             clauses: list[Any] = []
-            for i, (k_col, k_val) in enumerate(zip(keyset_cols, keyset_vals, strict=True)):
+            for i, ((k_col, k_dir), k_val) in enumerate(
+                zip(keyset_specs, keyset_vals, strict=True)
+            ):
                 if k_val is None:
                     continue
-                cmp_expr = (k_col < k_val) if effective_order == "desc" else (k_col > k_val)
+                cmp_expr = (k_col < k_val) if k_dir == "desc" else (k_col > k_val)
                 if i == 0:
                     clauses.append(cmp_expr)
                 else:
                     eq_prefix = [
                         (
-                            keyset_cols[j].is_(None)
+                            keyset_specs[j][0].is_(None)
                             if keyset_vals[j] is None
-                            else keyset_cols[j] == keyset_vals[j]
+                            else keyset_specs[j][0] == keyset_vals[j]
                         )
                         for j in range(i)
                     ]
@@ -451,7 +509,7 @@ class CursorPagination(BasePagination[T]):
 
         query = query.order_by(None)
         order_clauses = [
-            col.desc() if effective_order == "desc" else col.asc() for col in keyset_cols
+            col.desc() if direction == "desc" else col.asc() for col, direction in keyset_specs
         ]
         query = query.order_by(*order_clauses)
 
@@ -464,7 +522,9 @@ class CursorPagination(BasePagination[T]):
 
         if has_more:
             items = items[:size]
-            next_cursor = self._encode_cursor(items[-1], effective_cursor_field, pk_cols)
+            next_cursor = self._encode_cursor(
+                items[-1], effective_cursor_field, pk_cols, keyset_specs
+            )
 
         meta = {"next_cursor": next_cursor, "has_more": has_more, "size": size}
         return PaginatedResult(data=items, meta=meta)
