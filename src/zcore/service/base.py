@@ -58,6 +58,24 @@ class AbstractService(Generic[ModelType]):
         """
         raise NotImplementedError
 
+    async def get_by_id(
+        self,
+        target: ModelType | Any,
+        fields: list[Any] | None = None,
+        options: list[ExecutableOption] | None = None,
+    ) -> ModelType:
+        """Fetch a single domain entity by its single or composite primary key.
+
+        Args:
+            target: Model instance, scalar key, composite key tuple/list, or key mapping.
+            fields: Selective list of model fields to return. Defaults to None.
+            options: Execution configurations such as load options. Defaults to None.
+
+        Returns:
+            The retrieved model instance.
+        """
+        raise NotImplementedError
+    
     async def get_by_ids(
         self,
         ids: list[Any],
@@ -118,6 +136,30 @@ class ReadServiceMixin(AbstractService[ModelType]):
             raise EntityNotFound(message=f"{self.model.__name__} not found.")
         return await self.post_get(result)
 
+    async def get_by_id(
+        self,
+        target: ModelType | Any,
+        fields: list[Any] | None = None,
+        options: list[ExecutableOption] | None = None,
+    ) -> ModelType:
+        """Fetch a single domain entity by primary key, applying post-retrieval hooks.
+
+        Args:
+            target: Model instance, scalar key, composite key tuple/list, or key mapping.
+            fields: Selective list of model fields to load. Defaults to None.
+            options: Additional execution options. Defaults to None.
+
+        Returns:
+            The processed database model instance.
+
+        Raises:
+            EntityNotFound: If no matching entity is found in the database.
+        """
+        result = await self.repository.get_by_id(target, fields=fields, options=options)
+        if not result:
+            raise EntityNotFound(message=f"{self.model.__name__} not found.")
+        return await self.post_get(result)
+
     async def get_by_ids(
         self,
         ids: list[Any],
@@ -164,6 +206,38 @@ class ReadServiceMixin(AbstractService[ModelType]):
 class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
     """Mixin implementing standardized mutation, persistence, and deletion orchestration routines."""
 
+    auto_resolve_target: bool = True
+    
+    async def resolve_target(
+            self,
+            target: ModelType | Any,
+            *,
+            include_deleted: bool = False,
+        ) -> ModelType:
+            """Resolve a primary key target into a persisted database model instance.
+    
+            If `target` is already an instance of `self.model`, it is returned directly
+            without executing an additional database query.
+    
+            Args:
+                target: Model instance, scalar key, composite key tuple/list, or key mapping.
+                include_deleted: If True, bypasses soft-delete scoping during lookup.
+                    Defaults to False.
+    
+            Returns:
+                The resolved database model instance.
+    
+            Raises:
+                EntityNotFound: If no matching entity exists in the database.
+            """
+            if isinstance(target, self.model):
+                return target
+    
+            record = await self.repository.get_by_id(target, include_deleted=include_deleted)
+            if not record:
+                raise EntityNotFound(message=f"{self.model.__name__} not found.")
+            return record
+
     async def pre_create(self, schema: BaseModel) -> dict[str, Any] | None:
         """Hook triggered prior to single-record database insertion."""
         return None
@@ -198,7 +272,7 @@ class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
         """Hook triggered after updating a batch of records."""
         pass
 
-    async def pre_delete(self, id: Any, force: bool = False) -> None:
+    async def pre_delete(self, target: ModelType | Any, force: bool = False) -> None:
         """Hook triggered prior to deleting a single record."""
         pass
 
@@ -214,7 +288,7 @@ class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
         """Hook triggered after deleting a batch of records."""
         pass
 
-    async def pre_restore(self, id: Any) -> None:
+    async def pre_restore(self, target: ModelType | Any) -> None:
         """Hook triggered prior to restoring a single soft-deleted record."""
         pass
 
@@ -312,9 +386,12 @@ class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
         **extra_data: Any,
     ) -> ModelType:
         """Orchestrate modifications to an existing domain entity."""
-        hook_data = await self.pre_update(target, schema, partial) or {}
+        resolved_target: ModelType | Any = (
+            await self.resolve_target(target) if self.auto_resolve_target else target
+        )
+        hook_data = await self.pre_update(resolved_target, schema, partial) or {}
         combined_extra = {**hook_data, **extra_data}
-        result = await self.on_update(target, schema, partial, **combined_extra)
+        result = await self.on_update(resolved_target, schema, partial, **combined_extra)
         if not result:
             raise EntityNotFound(message=f"{self.model.__name__} not found.")
         await self.post_update(result)
@@ -336,8 +413,13 @@ class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
 
     async def delete(self, target: ModelType | Any, force: bool = False) -> ModelType:
         """Orchestrate the deletion and cleanup of a single domain entity."""
-        await self.pre_delete(target, force=force)
-        result = await self.on_delete(target, force=force)
+        resolved_target: ModelType | Any = (
+            await self.resolve_target(target, include_deleted=force)
+            if self.auto_resolve_target
+            else target
+        )
+        await self.pre_delete(resolved_target, force=force)
+        result = await self.on_delete(resolved_target, force=force)
         if not result:
             raise EntityNotFound(message=f"{self.model.__name__} not found.")
         await self.post_delete(result, force=force)
@@ -354,8 +436,24 @@ class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
 
     async def restore(self, target: ModelType | Any) -> ModelType:
         """Orchestrate the restoration of a soft-deleted domain entity."""
-        await self.pre_restore(target)
-        result = await self.on_restore(target)
+        if self.auto_resolve_target:
+            if not self.repository._supports_soft_delete():
+                raise EntityNotFound(
+                    message=f"{self.model.__name__} not found or not soft-deleted."
+                )
+            try:
+                resolved_target: ModelType | Any = await self.resolve_target(
+                    target, include_deleted=True
+                )
+            except EntityNotFound as e:
+                raise EntityNotFound(
+                    message=f"{self.model.__name__} not found or not soft-deleted."
+                ) from e
+        else:
+            resolved_target = target
+
+        await self.pre_restore(resolved_target)
+        result = await self.on_restore(resolved_target)
         if not result:
             raise EntityNotFound(message=f"{self.model.__name__} not found or not soft-deleted.")
         await self.post_restore(result)

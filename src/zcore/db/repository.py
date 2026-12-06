@@ -331,6 +331,35 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
         result = await self.db.execute(query)
         return result.scalars().first()
 
+    async def get_by_id(
+        self,
+        target: ModelType | Any,
+        fields: list[Any] | None = None,
+        options: list[ExecutableOption] | None = None,
+        include_deleted: bool = False,
+    ) -> ModelType | None:
+        """Fetch a single record by its single or composite primary key target.
+
+        Args:
+            target: Model instance, scalar key, tuple/list of composite key values,
+                or mapping of key fields to values.
+            fields: Specific entity fields to selectively load. Defaults to None.
+            options: Additional SQLAlchemy executable options. Defaults to None.
+            include_deleted: If True, bypasses `scope_query` (e.g. soft-delete filtering)
+                during lookup. Defaults to False.
+
+        Returns:
+            The retrieved model instance, or None if no matching record is found.
+        """
+        condition = self._build_pk_condition(target)
+        query = select(self.model).where(condition) if include_deleted else self._get_base_query().where(condition)
+        if fields:
+            query = query.options(load_only(*fields))
+        if options:
+            query = query.options(*options) if isinstance(options, list) else query.options(options)
+        result = await self.db.execute(query)
+        return result.scalars().first()
+    
     async def get_by_ids(
         self,
         ids: list[Any],
@@ -582,14 +611,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            condition = self._build_pk_condition(target)
-            if force:
-                query = select(self.model).where(condition)
-                result = await self.db.execute(query)
-                record = result.scalars().first()
-            else:
-                record = await self.get(condition)
-
+            record = await self.get_by_id(target, include_deleted=force)
             if not record:
                 return None
 
@@ -671,10 +693,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            condition = self._build_pk_condition(target)
-            query = select(self.model).where(condition)
-            result = await self.db.execute(query)
-            record = result.scalars().first()
+            record = await self.get_by_id(target, include_deleted=True)
             if not record:
                 return None
 
