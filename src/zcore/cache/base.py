@@ -181,6 +181,10 @@ class BaseCache(Generic[T]):
     ) -> T | BaseModel | Any | None:
         """Retrieve and deserialize a cache record by its key.
 
+        Queries Redis when available and only falls back to the local cache when
+        Redis is unconfigured or encounters a connection failure, preventing stale
+        local entries from shadowing authoritative Redis misses or expirations.
+
         Args:
             key: The unique identifier key query.
             target_type: Optional Pydantic model class type to validate the decoded
@@ -194,14 +198,16 @@ class BaseCache(Generic[T]):
         full_key = self._get_key(key)
         client = self.redis_client
         raw_val = None
+        redis_succeeded = False
 
         if client:
             try:
                 raw_val = await client.get(full_key)
+                redis_succeeded = True
             except Exception as e:
                 logger.error(f"Redis get failed in '{self.prefix}': {e}")
 
-        if raw_val is None:
+        if not redis_succeeded:
             raw_val = self._local_cache.get(full_key)
 
         if raw_val is None:
@@ -210,7 +216,7 @@ class BaseCache(Generic[T]):
         try:
             parsed_data = json_loads(raw_val) if isinstance(raw_val, (str, bytes)) else raw_val
 
-            if target_type and issubclass(target_type, BaseModel):
+            if isinstance(target_type, type) and issubclass(target_type, BaseModel):
                 return target_type.model_validate(parsed_data)
 
             return parsed_data
@@ -240,6 +246,7 @@ class BaseCache(Generic[T]):
         if client:
             try:
                 await client.set(full_key, serialized_val, ex=effective_ttl)
+                self._local_cache.delete(full_key)
                 return
             except Exception as e:
                 logger.error(f"Redis set failed in '{self.prefix}': {e}")

@@ -61,7 +61,9 @@ class LocalStorageProvider(StorageProvider):
         """
         cleaned = file_path_or_url.replace("\\", "/").strip()
 
-        if self.url_prefix and cleaned.startswith(self.url_prefix):
+        if self.url_prefix and (
+            cleaned == self.url_prefix or cleaned.startswith(f"{self.url_prefix}/")
+        ):
             return cleaned[len(self.url_prefix) :].lstrip("/")
 
         try:
@@ -266,7 +268,9 @@ class LocalStorageProvider(StorageProvider):
             return ""
 
         cleaned = file_path_or_url.replace("\\", "/").strip()
-        if self.url_prefix and cleaned.startswith(self.url_prefix):
+        if self.url_prefix and (
+            cleaned == self.url_prefix or cleaned.startswith(f"{self.url_prefix}/")
+        ):
             return cleaned
 
         key = self._extract_key(file_path_or_url)

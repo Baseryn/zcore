@@ -69,7 +69,8 @@ class Settings(BaseSettings):
 
     This class parses configuration variables from both environment variables and
     optional file-based sources. It manages configuration for database, logging,
-    authentication, storage, timezones, pagination boundaries, caching, and stream capacities.
+    authentication, password hashing, storage, timezones, pagination boundaries,
+    caching, and stream capacities.
     """
 
     model_config = SettingsConfigDict(
@@ -90,11 +91,17 @@ class Settings(BaseSettings):
     AUTO_CONVERT_TIMEZONE: bool = True
 
     SECRET_KEY: str = "zcore-insecure-fallback-secret-key-must-be-changed"
+    JWT_PRIVATE_KEY: str | None = None
+    JWT_PUBLIC_KEY: str | None = None
     PROJECT_NAME: str = "ZCore Application"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     AUTH_CACHE_TTL: int = 300
+
+    ARGON2_MEMORY_COST: int = 65536
+    ARGON2_TIME_COST: int = 3
+    ARGON2_PARALLELISM: int = 4
 
     PAGINATION_DEFAULT_SIZE: int = 20
     PAGINATION_MAX_SIZE: int = 100
@@ -184,10 +191,19 @@ def get_settings(settings_class: type[T] = Settings) -> T:  # type: ignore[assig
 
 
 class SettingsProxy:
-    """Proxy object providing lazy attribute access to the active settings instance."""
+    """Proxy object providing lazy attribute access and forwarding to the active settings instance."""
 
     def __getattr__(self, name: str) -> Any:
         return getattr(get_settings(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(get_settings(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(get_settings(), name)
+
+    def __repr__(self) -> str:
+        return repr(get_settings())
 
 
 settings = SettingsProxy()

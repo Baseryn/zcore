@@ -39,6 +39,8 @@ class UnitOfWork:
         """
         self.session = session
         self.dispatcher = dispatcher
+        self._entered_depth: int | None = None
+        self._rolled_back: bool = False
 
         if not isinstance(getattr(self.session, "info", None), dict):
             self.session.info = {}  # type: ignore[misc]
@@ -98,8 +100,13 @@ class UnitOfWork:
 
     async def rollback(self) -> None:
         """Roll back the active savepoint or root database session and discard scoped events."""
-        current_depth = self.session.info.get("uow_depth", 0)
-        if self._savepoints and self._savepoints[-1][0] == current_depth:
+        self._rolled_back = True
+        target_depth = (
+            self._entered_depth
+            if self._entered_depth is not None
+            else self.session.info.get("uow_depth", 0)
+        )
+        if self._savepoints and self._savepoints[-1][0] == target_depth:
             _, savepoint, event_checkpoint = self._savepoints.pop()
             del self._pending_events[event_checkpoint:]
             if savepoint is not None:
@@ -108,12 +115,13 @@ class UnitOfWork:
                 await self.session.rollback()
             return
 
-        if current_depth > 1:
+        if target_depth > 1:
             return
 
         self._savepoints.clear()
-        self.session.info["uow_depth"] = 0
-        self.session.info["uow_managed"] = False
+        if self._entered_depth is None:
+            self.session.info["uow_depth"] = 0
+            self.session.info["uow_managed"] = False
         self._pending_events.clear()
         await self.session.rollback()
 
@@ -130,6 +138,8 @@ class UnitOfWork:
         next_depth = current_depth + 1
         self.session.info["uow_depth"] = next_depth
         self.session.info["uow_managed"] = True
+        self._entered_depth = next_depth
+        self._rolled_back = False
 
         if next_depth > 1:
             event_checkpoint = len(self._pending_events)
@@ -147,19 +157,28 @@ class UnitOfWork:
 
         Safely manages transaction completion by rolling back the active savepoint or
         root session on failure, releasing nested savepoints cleanly, and committing
-        only when exiting the outermost root transaction boundary.
+        only when exiting the outermost root transaction boundary without prior rollback.
 
         Args:
             exc_type: The type of exception raised inside the block, if any.
             exc_val: The exception instance raised, if any.
             exc_tb: The traceback associated with the exception, if any.
         """
-        previous_depth = self.session.info.get("uow_depth", 1)
+        previous_depth = (
+            self._entered_depth
+            if self._entered_depth is not None
+            else self.session.info.get("uow_depth", 1)
+        )
         current_depth = max(0, previous_depth - 1)
+        self._entered_depth = None
 
         if exc_type is not None:
             if previous_depth > 1:
-                if self._savepoints and self._savepoints[-1][0] == previous_depth:
+                if (
+                    not self._rolled_back
+                    and self._savepoints
+                    and self._savepoints[-1][0] == previous_depth
+                ):
                     _, savepoint, event_checkpoint = self._savepoints.pop()
                     del self._pending_events[event_checkpoint:]
                     if savepoint is not None:
@@ -168,18 +187,25 @@ class UnitOfWork:
                         await self.session.rollback()
                 self.session.info["uow_depth"] = current_depth
             else:
-                self._savepoints.clear()
                 self.session.info["uow_managed"] = False
                 self.session.info["uow_depth"] = 0
-                await self.rollback()
+                if not self._rolled_back:
+                    self._savepoints.clear()
+                    self._pending_events.clear()
+                    await self.session.rollback()
             return
 
         self.session.info["uow_depth"] = current_depth
         if previous_depth > 1:
-            if self._savepoints and self._savepoints[-1][0] == previous_depth:
+            if (
+                not self._rolled_back
+                and self._savepoints
+                and self._savepoints[-1][0] == previous_depth
+            ):
                 _, savepoint, _ = self._savepoints.pop()
                 if savepoint is not None:
                     await savepoint.commit()
         elif current_depth == 0:
             self.session.info["uow_managed"] = False
-            await self.commit()
+            if not self._rolled_back:
+                await self.commit()
