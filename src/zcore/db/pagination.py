@@ -210,7 +210,11 @@ class PageNumberPagination(BasePagination[T]):
             existing_keys: set[str] = set()
             for clause in existing_order:
                 elem = getattr(clause, "element", clause)
-                elem_key = get_orm_attr_key(mapper, elem) if hasattr(elem, "table") else getattr(elem, "key", None)
+                elem_key = (
+                    get_orm_attr_key(mapper, elem)
+                    if hasattr(elem, "table")
+                    else getattr(elem, "key", None)
+                )
                 if elem_key:
                     existing_keys.add(elem_key)
 
@@ -321,21 +325,28 @@ class CursorPagination(BasePagination[T]):
         cursor_field: str | None,
         pk_keys: tuple[str, ...],
         keyset_specs: list[tuple[Any, str]],
+        redacted_keys: set[str] | None = None,
     ) -> str:
         """Serialize and encode an entity's coordinate parameters to base64.
+
+        Redacts any restricted keyset column values so only safe PK coordinates are
+        exposed to clients when sorting internally on restricted fields.
 
         Args:
             last_item: The boundary database model record to serialize.
             cursor_field: The resolved coordinate field key, or None.
             pk_keys: Ordered Python ORM attribute keys of the model primary key columns.
             keyset_specs: Ordered sequence of `(column_attr, direction)` tuples used for keyset.
+            redacted_keys: Optional set of restricted keyset column keys to omit from payload.
 
         Returns:
             A base64 encoded URL-safe string representation of the cursor coordinate payload.
         """
+        redacted = redacted_keys or set()
         pk_keys_set = set(pk_keys)
         is_simple_single_pk = (
             len(pk_keys) == 1
+            and not redacted
             and len(keyset_specs) <= 2
             and all(col.key == pk_keys[0] or col.key == cursor_field for col, _ in keyset_specs)
         )
@@ -354,11 +365,11 @@ class CursorPagination(BasePagination[T]):
             extra_values = {
                 col.key: self._serialize_cursor_value(getattr(last_item, col.key, None))
                 for col, _ in keyset_specs
-                if col.key not in pk_keys_set
+                if col.key not in pk_keys_set and col.key not in redacted
             }
             value = (
                 self._serialize_cursor_value(getattr(last_item, cursor_field, None))
-                if cursor_field is not None
+                if cursor_field is not None and cursor_field not in redacted
                 else None
             )
             payload = {"value": value, "pks": pks_payload}
@@ -409,8 +420,10 @@ class CursorPagination(BasePagination[T]):
         """Paginate results using encoded keyset cursors for single or composite primary keys.
 
         Preserves existing multi-column query ordering when no conflicting cursor field is
-        requested, validates cursor fields against `ctx.restricted_fields`, handles nullable
-        columns deterministically, and appends primary key columns as tie-breakers.
+        requested, validates user-supplied cursor fields against `ctx.restricted_fields`,
+        redacts internally sorted restricted column values from client cursors (resolving them
+        server-side by PK), handles nullable columns deterministically, and appends primary
+        key columns as tie-breakers.
 
         Args:
             session: The active asynchronous database session.
@@ -422,7 +435,8 @@ class CursorPagination(BasePagination[T]):
             A keyset-based PaginatedResult container.
 
         Raises:
-            ForbiddenError: If the cursor field targets a field restricted by `ctx.restricted_fields`.
+            ForbiddenError: If the user-supplied cursor field targets a field restricted
+                by `ctx.restricted_fields`.
             ValidationError: If the specified cursor_field or cursor payload is invalid
                 for the target database model.
         """
@@ -500,13 +514,12 @@ class CursorPagination(BasePagination[T]):
                 effective_cursor_field = pk_keys[0]
             keyset_specs = [(getattr(model, pk_key), effective_order) for pk_key in pk_keys]
 
-        for col_attr, _ in keyset_specs:
-            if col_attr.key not in pk_keys and is_field_restricted(
-                col_attr.key, model, restricted, action=current_action
-            ):
-                raise ForbiddenError(
-                    message=f"Cursor pagination on restricted field '{col_attr.key}' is forbidden."
-                )
+        redacted_keys = {
+            col_attr.key
+            for col_attr, _ in keyset_specs
+            if col_attr.key not in pk_keys
+            and is_field_restricted(col_attr.key, model, restricted, action=current_action)
+        }
 
         dialect_name = self._get_dialect_name(session)
         supports_nulls_last = dialect_name != "mysql"
@@ -544,11 +557,39 @@ class CursorPagination(BasePagination[T]):
                     else:
                         raise ValidationError(message="Malformed cursor parameter provided.")
 
+            coerced_pk_map = {
+                pk_key: coerce_column_value(pk_col, raw_pk_map[pk_key])
+                for pk_col, pk_key in zip(pk_cols, pk_keys, strict=True)
+            }
+
+            server_resolved_map: dict[str, Any] = {}
+            missing_restricted_cols = [
+                col_attr for col_attr, _ in keyset_specs if col_attr.key in redacted_keys
+            ]
+            if missing_restricted_cols:
+                pk_cond = and_(
+                    *[getattr(model, pk_k) == coerced_pk_map[pk_k] for pk_k in pk_keys]
+                )
+                lookup_res = await session.execute(
+                    select(*missing_restricted_cols).where(pk_cond).limit(1)
+                )
+                boundary_row = lookup_res.first()
+                if boundary_row is not None:
+                    for col_attr, val in zip(missing_restricted_cols, boundary_row, strict=True):
+                        server_resolved_map[col_attr.key] = val
+
             raw_extra_values = cursor_data.get("values")
             extra_values_map = raw_extra_values if isinstance(raw_extra_values, dict) else {}
 
+            active_keyset_specs: list[tuple[Any, str]] = []
             keyset_vals: list[Any] = []
-            for idx, (k_col, _) in enumerate(keyset_specs):
+            for idx, (k_col, k_dir) in enumerate(keyset_specs):
+                if k_col.key in redacted_keys:
+                    if k_col.key in server_resolved_map:
+                        active_keyset_specs.append((k_col, k_dir))
+                        keyset_vals.append(server_resolved_map[k_col.key])
+                    continue
+
                 if k_col.key in extra_values_map:
                     raw_val = extra_values_map[k_col.key]
                 elif effective_cursor_field is not None and idx == 0:
@@ -557,29 +598,30 @@ class CursorPagination(BasePagination[T]):
                         if k_col.key in raw_pk_map and cursor_data["value"] is None
                         else cursor_data["value"]
                     )
-                elif k_col.key in raw_pk_map:
-                    raw_val = raw_pk_map[k_col.key]
+                elif k_col.key in coerced_pk_map:
+                    active_keyset_specs.append((k_col, k_dir))
+                    keyset_vals.append(coerced_pk_map[k_col.key])
+                    continue
                 elif idx == 0:
                     raw_val = cursor_data["value"]
                 else:
                     raise ValidationError(message="Malformed cursor parameter provided.")
+
+                active_keyset_specs.append((k_col, k_dir))
                 keyset_vals.append(coerce_column_value(k_col, raw_val))
 
             clauses: list[Any] = []
             for i, ((k_col, k_dir), k_val) in enumerate(
-                zip(keyset_specs, keyset_vals, strict=True)
+                zip(active_keyset_specs, keyset_vals, strict=True)
             ):
                 is_nullable = bool(getattr(k_col, "nullable", True))
+                nulls_are_last = supports_nulls_last or (dialect_name == "mysql" and k_dir == "desc")
                 cmp_expr: Any = None
 
-                if supports_nulls_last or k_dir == "desc":
+                if nulls_are_last:
                     if k_val is not None:
                         base_cmp = (k_col < k_val) if k_dir == "desc" else (k_col > k_val)
-                        cmp_expr = (
-                            or_(base_cmp, k_col.is_(None))
-                            if (is_nullable and supports_nulls_last)
-                            else base_cmp
-                        )
+                        cmp_expr = or_(base_cmp, k_col.is_(None)) if is_nullable else base_cmp
                 else:
                     if k_val is None:
                         cmp_expr = k_col.isnot(None)
@@ -594,9 +636,9 @@ class CursorPagination(BasePagination[T]):
                 else:
                     eq_prefix = [
                         (
-                            keyset_specs[j][0].is_(None)
+                            active_keyset_specs[j][0].is_(None)
                             if keyset_vals[j] is None
-                            else keyset_specs[j][0] == keyset_vals[j]
+                            else active_keyset_specs[j][0] == keyset_vals[j]
                         )
                         for j in range(i)
                     ]
@@ -624,7 +666,11 @@ class CursorPagination(BasePagination[T]):
         if has_more:
             items = items[:size]
             next_cursor = self._encode_cursor(
-                items[-1], effective_cursor_field, pk_keys, keyset_specs
+                items[-1],
+                effective_cursor_field,
+                pk_keys,
+                keyset_specs,
+                redacted_keys=redacted_keys,
             )
 
         meta = {"next_cursor": next_cursor, "has_more": has_more, "size": size}

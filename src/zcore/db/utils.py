@@ -1,15 +1,18 @@
 """Shared Database Utility Helpers.
 
 Provides reusable, framework-agnostic helpers for column type coercion,
-SQLAlchemy mapper attribute resolution, and context-aware field restriction checks.
+SQLAlchemy mapper attribute resolution, schema-to-model alias registration,
+and context-aware field restriction checks.
 """
 
 import uuid
+import weakref
 from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import inspect
 from sqlalchemy.sql.sqltypes import Date, DateTime
 
 from zcore.exceptions.base import ValidationError
@@ -17,6 +20,30 @@ from zcore.exceptions.base import ValidationError
 STANDARD_ACTIONS: frozenset[str] = frozenset(
     {"listview", "view", "create", "update", "delete", "lookup"}
 )
+
+_MODEL_ALIAS_REGISTRY: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+
+
+def register_model_aliases(model: Any, aliases: Iterable[str]) -> None:
+    """Associate schema domain names (e.g. `Zchema.__model__`) with an ORM model class.
+
+    Args:
+        model: Target SQLAlchemy declarative model class.
+        aliases: Collection of domain alias names to associate with `model`.
+    """
+    if model is None:
+        return
+    cleaned = {a.strip().lower() for a in aliases if isinstance(a, str) and a.strip()}
+    if not cleaned:
+        return
+    try:
+        existing = _MODEL_ALIAS_REGISTRY.get(model)
+        if existing is None:
+            _MODEL_ALIAS_REGISTRY[model] = cleaned
+        else:
+            existing.update(cleaned)
+    except TypeError:
+        pass
 
 
 def get_orm_attr_key(mapper: Any, col: Any) -> str:
@@ -59,7 +86,8 @@ def is_field_restricted(
     """Assess whether a field or dot-path is restricted under ZCore security policies.
 
     Supports both unprefixed paths (e.g. `"secret"`) and Zchema-style model/action
-    prefixed paths (e.g. `"users.secret"` or `"users.listview.secret"`).
+    prefixed paths matching `__tablename__`, `__name__`, `__model__`, or schema aliases
+    registered via `register_model_aliases`.
 
     Args:
         path: Field or relational dot-path to evaluate.
@@ -76,9 +104,31 @@ def is_field_restricted(
         return False
 
     normalized_path = path.lower()
-    model_name = getattr(model, "__tablename__", None)
-    normalized_model = model_name.lower() if isinstance(model_name, str) else None
     normalized_action = action.lower() if isinstance(action, str) and action else None
+
+    model_names: set[str] = set()
+    for attr in ("__tablename__", "__name__", "__model__"):
+        val = getattr(model, attr, None)
+        if isinstance(val, str) and val:
+            model_names.add(val.lower())
+
+    if model is not None:
+        try:
+            registered_aliases = _MODEL_ALIAS_REGISTRY.get(model)
+            if registered_aliases:
+                model_names.update(registered_aliases)
+        except TypeError:
+            pass
+
+    model_attrs_lower: set[str] = set()
+    if model is not None:
+        try:
+            mapper = inspect(model)
+            model_attrs_lower = {k.lower() for k in get_valid_column_keys(mapper)} | {
+                rel.lower() for rel in mapper.relationships.keys()
+            }
+        except Exception:
+            pass
 
     for raw_restricted in restricted_list:
         r_low = raw_restricted.lower()
@@ -86,32 +136,36 @@ def is_field_restricted(
         if normalized_path == r_low or normalized_path.startswith(r_low + "."):
             return True
 
-        if not normalized_model:
-            continue
-
-        if r_low == normalized_model or (
-            normalized_action and r_low == f"{normalized_model}.{normalized_action}"
-        ):
-            return True
-
-        if normalized_action and r_low.startswith(f"{normalized_model}.{normalized_action}."):
-            rel_path = r_low[len(f"{normalized_model}.{normalized_action}.") :]
-            if normalized_path == rel_path or normalized_path.startswith(rel_path + "."):
-                return True
-        elif r_low.startswith(f"{normalized_model}."):
-            remaining = r_low[len(normalized_model) + 1 :]
-            parts = remaining.split(".", 1)
-            if parts[0] in STANDARD_ACTIONS:
-                if normalized_action != parts[0]:
-                    continue
-                if len(parts) == 1:
+        for normalized_model in model_names:
+            if r_low == normalized_model or (
+                normalized_action and r_low == f"{normalized_model}.{normalized_action}"
+            ):
+                if r_low == normalized_model:
                     return True
-                rel_path = parts[1]
+                action_segment = normalized_action
+                if action_segment and action_segment not in model_attrs_lower:
+                    return True
+
+            if normalized_action and r_low.startswith(f"{normalized_model}.{normalized_action}."):
+                rel_path = r_low[len(f"{normalized_model}.{normalized_action}.") :]
                 if normalized_path == rel_path or normalized_path.startswith(rel_path + "."):
                     return True
-            else:
-                if normalized_path == remaining or normalized_path.startswith(remaining + "."):
-                    return True
+            elif r_low.startswith(f"{normalized_model}."):
+                remaining = r_low[len(normalized_model) + 1 :]
+                parts = remaining.split(".", 1)
+                if parts[0] in STANDARD_ACTIONS and not (
+                    len(parts) == 1 and parts[0] in model_attrs_lower
+                ):
+                    if normalized_action != parts[0]:
+                        continue
+                    if len(parts) == 1:
+                        return True
+                    rel_path = parts[1]
+                    if normalized_path == rel_path or normalized_path.startswith(rel_path + "."):
+                        return True
+                else:
+                    if normalized_path == remaining or normalized_path.startswith(remaining + "."):
+                        return True
 
     return False
 

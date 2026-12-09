@@ -198,6 +198,7 @@ class SearchEngine:
         restricted = set(ctx.restricted_fields)
         valid_columns = get_valid_column_keys(self.mapper)
         max_depth = self.max_depth
+        current_action = ctx.get("action")
 
         if search_in.include:
             for path in search_in.include:
@@ -213,16 +214,16 @@ class SearchEngine:
                     )
 
                 accumulated_path: list[str] = []
+                current_model = self.model
                 for part in parts:
                     accumulated_path.append(part)
                     current_path = ".".join(accumulated_path)
-                    if self._is_path_restricted(current_path, restricted):
+                    if self._is_path_restricted(current_path, restricted) or is_field_restricted(
+                        part, current_model, restricted, action=current_action
+                    ):
                         raise ForbiddenError(
                             message=f"Access to relation path '{current_path}' is restricted."
                         )
-
-                current_model = self.model
-                for part in parts:
                     rel = inspect(current_model).relationships.get(part)
                     if not rel:
                         raise ValidationError(message=f"Invalid include relation path: '{path}'")
@@ -261,13 +262,21 @@ class SearchEngine:
         """
         parts = field_path.split(".")
         current_model = self.model
+        current_action = ctx.get("action")
 
         accumulated_path: list[str] = []
         for i, part in enumerate(parts):
             accumulated_path.append(part)
             current_path = ".".join(accumulated_path)
+            remaining_path = ".".join(parts[i:])
 
-            if self._is_path_restricted(current_path, restricted):
+            if (
+                self._is_path_restricted(current_path, restricted)
+                or is_field_restricted(part, current_model, restricted, action=current_action)
+                or is_field_restricted(
+                    remaining_path, current_model, restricted, action=current_action
+                )
+            ):
                 raise ForbiddenError(
                     message=f"Filtering by restricted path '{current_path}' is forbidden."
                 )
