@@ -515,14 +515,14 @@ def gen_env(
     parent_dir = cwd.parent
     module_name = cwd.name
 
+    if str(cwd) not in sys.path:
+        sys.path.insert(0, str(cwd))
+
     if module_name.isidentifier():
         if str(parent_dir) not in sys.path:
             sys.path.insert(0, str(parent_dir))
         with contextlib.suppress(Exception):
             importlib.import_module(f"{module_name}.main")
-
-    if str(cwd) not in sys.path:
-        sys.path.insert(0, str(cwd))
 
     subclasses = Settings.__subclasses__()
     settings_class = (

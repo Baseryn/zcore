@@ -15,6 +15,7 @@ import structlog
 from anyio import Path, to_thread
 from fastapi import UploadFile
 
+from zcore.config import settings
 from zcore.exceptions.base import AppException
 from zcore.storage.base import StorageProvider
 from zcore.storage.validators import BaseStorageValidator
@@ -33,20 +34,31 @@ class LocalStorageProvider(StorageProvider):
 
     def __init__(
         self,
-        base_path: str = "./storage",
-        url_prefix: str = "/storage",
+        base_path: str | None = None,
+        url_prefix: str | None = None,
         validators: list[BaseStorageValidator] | None = None,
     ) -> None:
         """Initialize the LocalStorageProvider.
 
         Args:
-            base_path: The root directory reserved for file uploads. Defaults to "./storage".
-            url_prefix: The HTTP prefix mapped to static uploads. Defaults to "/storage".
+            base_path: The root directory reserved for file uploads. Defaults to
+                `Settings.STORAGE_PATH`.
+            url_prefix: The HTTP prefix mapped to static uploads. Defaults to
+                `Settings.STORAGE_URL_PREFIX`.
             validators: Configured file validators. Defaults to None.
         """
-        self.raw_base_path = base_path
-        self.base_path = StdPath(base_path).resolve()
-        self.url_prefix = "/" + url_prefix.strip("/\\") if url_prefix.strip("/\\") else ""
+        effective_base_path = (
+            base_path if base_path is not None else getattr(settings, "STORAGE_PATH", "./storage")
+        )
+        effective_url_prefix = (
+            url_prefix
+            if url_prefix is not None
+            else getattr(settings, "STORAGE_URL_PREFIX", "/storage")
+        )
+        self.raw_base_path = effective_base_path
+        self.base_path = StdPath(effective_base_path).resolve()
+        cleaned_prefix = effective_url_prefix.strip("/\\")
+        self.url_prefix = f"/{cleaned_prefix}" if cleaned_prefix else ""
         self.validators = validators or []
         self.base_path.mkdir(parents=True, exist_ok=True)
 

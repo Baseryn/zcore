@@ -34,10 +34,12 @@ def init_stream_redis(client: Any) -> None:
 class StreamManager:
     """Coordinates active listener queues and Redis PubSub operations.
 
-    Supports cluster-wide event routing via subscription channels formatted as
-    `stream:user:<user_id>`, falling back to local memory queues if Redis is unavailable.
+    Supports cluster-wide event routing via configurable subscription channels
+    (defaulting to `stream:user:<user_id>`), falling back to local memory queues if
+    Redis is unavailable.
 
     Attributes:
+        channel_prefix: Channel namespace prefix applied to user stream subscriptions.
         users_queues: In-memory mapping of user IDs (UUID, int, str) to lists of active
             asyncio listener queues.
         _pubsub_task: The background asyncio Task processing incoming Redis PubSub frames.
@@ -45,8 +47,14 @@ class StreamManager:
         _lock: Reentrant async lock protecting user queue state modifications.
     """
 
-    def __init__(self) -> None:
-        """Initialize the StreamManager instance."""
+    def __init__(self, channel_prefix: str = "stream:user") -> None:
+        """Initialize the StreamManager instance.
+
+        Args:
+            channel_prefix: Channel namespace prefix used for Redis PubSub routing.
+                Defaults to "stream:user".
+        """
+        self.channel_prefix = channel_prefix.strip(":")
         self.users_queues: dict[Any, list[asyncio.Queue[Any]]] = {}
         self._pubsub_task: asyncio.Task[None] | None = None
         self._pubsub: Any = None
@@ -61,6 +69,21 @@ class StreamManager:
         """
         return _stream_redis_client
 
+    def _channel_pattern(self) -> str:
+        """Construct the Redis PubSub pattern string for subscribed user channels."""
+        return f"{self.channel_prefix}:*" if self.channel_prefix else "*"
+
+    def _channel_name(self, user_id: Any) -> str:
+        """Construct the full Redis PubSub channel name for a specific user."""
+        return f"{self.channel_prefix}:{user_id}" if self.channel_prefix else str(user_id)
+
+    def _extract_user_id_from_channel(self, channel: str) -> str:
+        """Extract the target user identifier from a published Redis channel name."""
+        prefix_with_colon = f"{self.channel_prefix}:"
+        if self.channel_prefix and channel.startswith(prefix_with_colon):
+            return channel[len(prefix_with_colon) :]
+        return channel.rsplit(":", 1)[-1]
+
     async def start_listening(self) -> None:
         """Initiate background Redis PubSub pattern-matching subscribers."""
         client = self.redis_client
@@ -69,7 +92,7 @@ class StreamManager:
         pubsub: Any = None
         try:
             pubsub = client.pubsub()
-            await pubsub.psubscribe("stream:user:*")
+            await pubsub.psubscribe(self._channel_pattern())
             self._pubsub = pubsub
             self._pubsub_task = asyncio.create_task(self._listen_to_redis(pubsub))
         except Exception as e:
@@ -89,6 +112,7 @@ class StreamManager:
         active_pubsub = pubsub if pubsub is not None else self._pubsub
         if active_pubsub is None:
             return
+        pattern = self._channel_pattern()
         try:
             async for message in active_pubsub.listen():
                 msg_type = message.get("type")
@@ -98,7 +122,7 @@ class StreamManager:
                     channel = message["channel"]
                     if isinstance(channel, bytes):
                         channel = channel.decode("utf-8")
-                    user_id_str = channel.split(":", 2)[-1]
+                    user_id_str = self._extract_user_id_from_channel(channel)
                     data = json_loads(message["data"])
                     await self._local_publish(user_id_str, data)
         except asyncio.CancelledError:
@@ -109,7 +133,7 @@ class StreamManager:
             if self._pubsub is active_pubsub:
                 self._pubsub = None
             try:
-                await active_pubsub.punsubscribe("stream:user:*")
+                await active_pubsub.punsubscribe(pattern)
                 await active_pubsub.close()
                 logger.debug("Redis PubSub connection safely released.")
             except Exception as e:
@@ -189,7 +213,7 @@ class StreamManager:
         client = self.redis_client
         if client:
             try:
-                await client.publish(f"stream:user:{user_id}", json_dumps(data))
+                await client.publish(self._channel_name(user_id), json_dumps(data))
                 return
             except Exception as e:
                 logger.error(f"Redis publish failed: {e}")

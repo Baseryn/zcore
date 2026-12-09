@@ -68,6 +68,14 @@ class BaseAuth(Generic[T]):
         """
         raise NotImplementedError
 
+    async def invalidate_cache(self, identity: Any) -> None:
+        """Evict the cached authentication record for a specific user identity.
+
+        Args:
+            identity: The identity claim value associated with the cached user entry.
+        """
+        await self.cache.delete(f"user:{identity}")
+
     async def __call__(
         self, request: Request, token: str | None = Depends(oauth2_scheme)
     ) -> T | None:

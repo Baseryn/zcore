@@ -22,6 +22,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 
 import structlog
@@ -461,76 +462,107 @@ async def background_scope(
             structlog.contextvars.bind_contextvars(**prev_structlog_context)
 
 
-def background_task(func: Callable[..., Any]) -> Callable[..., Any]:
+@overload
+def background_task(func: Callable[..., Any]) -> Callable[..., Any]: ...
+
+
+@overload
+def background_task(
+    func: None = None,
+    *,
+    inherit_context: bool = True,
+    **custom_context: Any,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+
+
+def background_task(
+    func: Callable[..., Any] | None = None,
+    *,
+    inherit_context: bool = True,
+    **custom_context: Any,
+) -> Callable[..., Any]:
     """Decorator that wraps a background task with an isolated scope and auto-resolves dependencies.
 
-    Inspects the wrapped function's signature and automatically resolves any unprovided,
-    type-annotated parameters directly from the global IoC container within a dedicated background scope.
-    Supports both asynchronous coroutines and standard synchronous functions.
+    Can be used directly (`@background_task`) or configured with scope parameters
+    (`@background_task(inherit_context=False, ...)`). Inspects the wrapped function's signature
+    and automatically resolves any unprovided, type-annotated parameters directly from the global
+    IoC container within a dedicated background scope. Supports both asynchronous coroutines and
+    standard synchronous functions.
 
     Args:
         func: The target synchronous or asynchronous callable to execute in the background.
+        inherit_context: If True, clones active request context parameters into the background scope.
+        **custom_context: Explicit key-value parameters to seed or override in the background context.
 
     Returns:
-        An asynchronous wrapped callable suitable for scheduling with FastAPI BackgroundTasks.
+        An asynchronous wrapped callable or decorator suitable for FastAPI BackgroundTasks.
     """
-    is_coroutine = inspect.iscoroutinefunction(func)
 
-    def _warn_if_closed_session_passed(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-        for arg in args:
-            if isinstance(arg, AsyncSession):
-                logger.warning(
-                    "Passing an existing AsyncSession directly to a background task is discouraged. "
-                    "Background tasks should allow @background_task to inject an isolated session automatically."
-                )
-        for k, v in kwargs.items():
-            if isinstance(v, AsyncSession):
-                logger.warning(
-                    f"Passing an existing AsyncSession directly via argument '{k}' to a background task is discouraged. "
-                    "Background tasks should allow @background_task to inject an isolated session automatically."
-                )
+    def _wrap(target_func: Callable[..., Any]) -> Callable[..., Any]:
+        is_coroutine = inspect.iscoroutinefunction(target_func)
 
-    def _resolve_injections(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
-        sig = inspect.signature(func)
-        bound_args = sig.bind_partial(*args, **kwargs)
-        resolved_kwargs = dict(kwargs)
+        def _warn_if_closed_session_passed(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            for arg in args:
+                if isinstance(arg, AsyncSession):
+                    logger.warning(
+                        "Passing an existing AsyncSession directly to a background task is discouraged. "
+                        "Background tasks should allow @background_task to inject an isolated session automatically."
+                    )
+            for k, v in kwargs.items():
+                if isinstance(v, AsyncSession):
+                    logger.warning(
+                        f"Passing an existing AsyncSession directly via argument '{k}' to a background task is discouraged. "
+                        "Background tasks should allow @background_task to inject an isolated session automatically."
+                    )
 
-        try:
-            type_hints = get_type_hints(func, include_extras=True)
-        except Exception:
-            type_hints = {}
+        def _resolve_injections(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+            sig = inspect.signature(target_func)
+            bound_args = sig.bind_partial(*args, **kwargs)
+            resolved_kwargs = dict(kwargs)
 
-        for param_name, param in sig.parameters.items():
-            if param_name in bound_args.arguments:
-                continue
-            if param.default is not inspect.Parameter.empty:
-                continue
-            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                continue
-            raw_annotation = type_hints.get(param_name, param.annotation)
-            if raw_annotation is not inspect.Parameter.empty:
-                annotation = container._unwrap_type(raw_annotation)
-                resolved_kwargs[param_name] = container.resolve(annotation)
+            try:
+                type_hints = get_type_hints(target_func, include_extras=True)
+            except Exception:
+                type_hints = {}
 
-        return resolved_kwargs
+            for param_name, param in sig.parameters.items():
+                if param_name in bound_args.arguments:
+                    continue
+                if param.default is not inspect.Parameter.empty:
+                    continue
+                if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                raw_annotation = type_hints.get(param_name, param.annotation)
+                if raw_annotation is not inspect.Parameter.empty:
+                    annotation = container._unwrap_type(raw_annotation)
+                    resolved_kwargs[param_name] = container.resolve(annotation)
 
-    if is_coroutine:
+            return resolved_kwargs
 
-        @functools.wraps(func)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _warn_if_closed_session_passed(args, kwargs)
-            async with background_scope():
-                final_kwargs = _resolve_injections(args, kwargs)
-                return await func(*args, **final_kwargs)
+        if is_coroutine:
 
-        return async_wrapper
-    else:
+            @functools.wraps(target_func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                _warn_if_closed_session_passed(args, kwargs)
+                async with background_scope(inherit_context=inherit_context, **custom_context):
+                    final_kwargs = _resolve_injections(args, kwargs)
+                    return await target_func(*args, **final_kwargs)
 
-        @functools.wraps(func)
-        async def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _warn_if_closed_session_passed(args, kwargs)
-            async with background_scope():
-                final_kwargs = _resolve_injections(args, kwargs)
-                return await to_thread.run_sync(functools.partial(func, *args, **final_kwargs))
+            return async_wrapper
+        else:
 
-        return sync_wrapper
+            @functools.wraps(target_func)
+            async def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+                _warn_if_closed_session_passed(args, kwargs)
+                async with background_scope(inherit_context=inherit_context, **custom_context):
+                    final_kwargs = _resolve_injections(args, kwargs)
+                    return await to_thread.run_sync(
+                        functools.partial(target_func, *args, **final_kwargs)
+                    )
+
+            return sync_wrapper
+
+    if func is not None:
+        return _wrap(func)
+
+    return _wrap
