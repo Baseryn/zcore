@@ -91,9 +91,9 @@ class BaseAuth(Generic[T]):
         try:
             payload = Security.decode_jwt(token)
             identity = payload.get(self.identity_claim)
-            if not identity or payload.get("type") != self.token_type:
+            if identity is None or identity == "" or payload.get("type") != self.token_type:
                 raise AuthError(message="Invalid token structure or type.")
-        except Exception:
+        except AuthError:
             if not self.auto_error:
                 return None
             raise AuthError(message="Invalid token or token has expired.")

@@ -17,7 +17,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from zcore.config import settings
-from zcore.context.context import _request_context_store
+from zcore.context.context import ZContext, _request_context_store
 from zcore.db.setup import db_manager
 from zcore.kernel.di import _current_scope_id, _scoped_instances, container
 from zcore.kernel.events import EventDispatcher
@@ -303,7 +303,7 @@ class UserContext(ZTestFixture):
 
     def __init__(
         self,
-        user_id: Any,
+        user_id: Any | None = None,
         scopes: list[str] | None = None,
         is_superuser: bool = False,
         extra_context: dict[str, Any] | None = None,
@@ -311,7 +311,7 @@ class UserContext(ZTestFixture):
         """Initialize user context fixture.
 
         Args:
-            user_id: Polymorphic unique identifier of the simulated user.
+            user_id: Polymorphic unique identifier of the simulated user, or None for anonymous context.
             scopes: Security scopes granted to the simulated user.
             is_superuser: Flag denoting administrator privileges.
             extra_context: Arbitrary key-value parameters to seed into the context store.
@@ -321,21 +321,29 @@ class UserContext(ZTestFixture):
         self.is_superuser = is_superuser
         self.extra_context = extra_context or {}
         self._token: Any = None
+        self._ambient_token: Any = None
 
     async def setUp(self) -> None:
-        """Seed context parameters for the upcoming test scope."""
+        """Seed context parameters and ambient request baseline for the upcoming test scope."""
         current_store = _request_context_store.get()
         new_store = dict(current_store)
-        new_store["user_id"] = self.user_id
-        new_store["scopes"] = self.scopes
-        new_store["is_superuser"] = self.is_superuser
+        if self.user_id is not None:
+            new_store["user_id"] = self.user_id
+            new_store["scopes"] = self.scopes
+            new_store["is_superuser"] = self.is_superuser
         for key, val in self.extra_context.items():
-            new_store[key] = val
+            if key == "restricted_fields":
+                new_store[key] = frozenset(val) if val else frozenset()
+            else:
+                new_store[key] = val
         self._token = _request_context_store.set(new_store)
+        self._ambient_token = ZContext.seed_ambient(new_store)
 
     async def tearDown(self) -> None:
-        """Revert context parameters to their original pre-test state."""
-        if self._token:
+        """Revert context parameters and ambient baseline to their original pre-test state."""
+        if self._ambient_token is not None:
+            ZContext.reset_ambient(self._ambient_token)
+        if self._token is not None:
             _request_context_store.reset(self._token)
 
 

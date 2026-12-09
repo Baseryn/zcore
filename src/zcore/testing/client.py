@@ -269,7 +269,7 @@ class ZTestClient:
                 )
             )
 
-        if user_id is not None:
+        if user_id is not None or extra_context:
             scopes_list = scopes or []
             fixtures.append(
                 UserContext(
@@ -280,12 +280,16 @@ class ZTestClient:
                 )
             )
 
+        if user_id is not None:
+            scopes_list = scopes or []
+            extra_attrs_dict = extra_user_attrs or {}
+            extra_ctx_dict = extra_context or {}
             user_attrs = {
                 "id": user_id,
                 "is_active": True,
                 "is_superuser": is_superuser,
                 "scopes": scopes_list,
-                **(extra_user_attrs or {}),
+                **extra_attrs_dict,
             }
 
             async def get_mock_user() -> Any:
@@ -293,8 +297,26 @@ class ZTestClient:
                 ctx.set("scopes", scopes_list)
                 if is_superuser:
                     ctx.set("is_superuser", True)
-                for k, v in (extra_user_attrs or {}).items():
-                    ctx.set(k, v)
+
+                reserved_ctx_keys = {"action", "_schema_pruned"}
+                for k, v in extra_attrs_dict.items():
+                    if k in reserved_ctx_keys:
+                        continue
+                    if k == "all_restricted_fields":
+                        ctx.restricted_fields = frozenset(v) if v else frozenset()
+                    elif k == "restricted_fields":
+                        if "all_restricted_fields" not in extra_attrs_dict:
+                            ctx.restricted_fields = frozenset(v) if v else frozenset()
+                    else:
+                        ctx.set(k, v)
+
+                for k, v in extra_ctx_dict.items():
+                    if k == "restricted_fields":
+                        ctx.restricted_fields = frozenset(v) if v else frozenset()
+                    elif k == "user_id":
+                        ctx.user_id = v
+                    else:
+                        ctx.set(k, v)
 
                 if user_model is not None:
                     return user_model.model_validate(user_attrs)
@@ -314,7 +336,7 @@ class ZTestClient:
                 GenericMockUser.is_superuser = is_superuser
                 GenericMockUser.scopes = scopes_list
 
-                return GenericMockUser(extra_user_attrs or {})
+                return GenericMockUser(extra_attrs_dict)
 
             auth_stubs: list[Any] = [get_current_user_stub, get_optional_user_stub]
             if user_dependency is not None:

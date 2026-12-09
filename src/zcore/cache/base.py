@@ -113,9 +113,10 @@ async def close_cache() -> None:
         logger.debug("Cache memory eviction loop stopped.")
 
     if _shared_redis_client:
+        client = _shared_redis_client
+        _shared_redis_client = None
         try:
-            await _shared_redis_client.aclose()
-            _shared_redis_client = None
+            await client.aclose()
             logger.debug("Shared Redis cache connection closed successfully.")
         except Exception as e:
             logger.error(f"Failed to cleanly close Redis cache: {e}")

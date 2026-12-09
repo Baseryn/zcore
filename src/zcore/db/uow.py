@@ -6,6 +6,7 @@ depth-aware propagation and database savepoints, ensuring that changes are commi
 atomically by the root boundary while buffering domain events until transactions succeed.
 """
 
+from dataclasses import dataclass
 from typing import Any
 
 import structlog
@@ -14,6 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from zcore.kernel.events import EventDispatcher
 
 logger = structlog.get_logger()
+
+
+@dataclass(slots=True)
+class _UoWScope:
+    """Tracks depth and rollback status for a single UnitOfWork entry frame."""
+
+    depth: int
+    rolled_back: bool = False
 
 
 class UnitOfWork:
@@ -39,8 +48,7 @@ class UnitOfWork:
         """
         self.session = session
         self.dispatcher = dispatcher
-        self._entered_depth: int | None = None
-        self._rolled_back: bool = False
+        self._scope_stack: list[_UoWScope] = []
 
         if not isinstance(getattr(self.session, "info", None), dict):
             self.session.info = {}  # type: ignore[misc]
@@ -100,12 +108,13 @@ class UnitOfWork:
 
     async def rollback(self) -> None:
         """Roll back the active savepoint or root database session and discard scoped events."""
-        self._rolled_back = True
-        target_depth = (
-            self._entered_depth
-            if self._entered_depth is not None
-            else self.session.info.get("uow_depth", 0)
-        )
+        if self._scope_stack:
+            active_scope = self._scope_stack[-1]
+            active_scope.rolled_back = True
+            target_depth = active_scope.depth
+        else:
+            target_depth = self.session.info.get("uow_depth", 0)
+
         if self._savepoints and self._savepoints[-1][0] == target_depth:
             _, savepoint, event_checkpoint = self._savepoints.pop()
             del self._pending_events[event_checkpoint:]
@@ -119,7 +128,7 @@ class UnitOfWork:
             return
 
         self._savepoints.clear()
-        if self._entered_depth is None:
+        if not self._scope_stack:
             self.session.info["uow_depth"] = 0
             self.session.info["uow_managed"] = False
         self._pending_events.clear()
@@ -138,8 +147,7 @@ class UnitOfWork:
         next_depth = current_depth + 1
         self.session.info["uow_depth"] = next_depth
         self.session.info["uow_managed"] = True
-        self._entered_depth = next_depth
-        self._rolled_back = False
+        self._scope_stack.append(_UoWScope(depth=next_depth))
 
         if next_depth > 1:
             event_checkpoint = len(self._pending_events)
@@ -164,18 +172,18 @@ class UnitOfWork:
             exc_val: The exception instance raised, if any.
             exc_tb: The traceback associated with the exception, if any.
         """
-        previous_depth = (
-            self._entered_depth
-            if self._entered_depth is not None
-            else self.session.info.get("uow_depth", 1)
+        scope = (
+            self._scope_stack.pop()
+            if self._scope_stack
+            else _UoWScope(depth=self.session.info.get("uow_depth", 1))
         )
+        previous_depth = scope.depth
         current_depth = max(0, previous_depth - 1)
-        self._entered_depth = None
 
         if exc_type is not None:
             if previous_depth > 1:
                 if (
-                    not self._rolled_back
+                    not scope.rolled_back
                     and self._savepoints
                     and self._savepoints[-1][0] == previous_depth
                 ):
@@ -189,7 +197,7 @@ class UnitOfWork:
             else:
                 self.session.info["uow_managed"] = False
                 self.session.info["uow_depth"] = 0
-                if not self._rolled_back:
+                if not scope.rolled_back:
                     self._savepoints.clear()
                     self._pending_events.clear()
                     await self.session.rollback()
@@ -198,7 +206,7 @@ class UnitOfWork:
         self.session.info["uow_depth"] = current_depth
         if previous_depth > 1:
             if (
-                not self._rolled_back
+                not scope.rolled_back
                 and self._savepoints
                 and self._savepoints[-1][0] == previous_depth
             ):
@@ -207,5 +215,5 @@ class UnitOfWork:
                     await savepoint.commit()
         elif current_depth == 0:
             self.session.info["uow_managed"] = False
-            if not self._rolled_back:
+            if not scope.rolled_back:
                 await self.commit()

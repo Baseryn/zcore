@@ -507,7 +507,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         Returns:
             The created and refreshed database model instance.
         """
-        data = schema.model_dump()
+        data = self._filter_unrestricted_data(schema, partial=False)
         data.update(extra_data)
         record = self.model(**data)
         self.db.add(record)
@@ -531,7 +531,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if not schemas:
             return []
 
-        payloads = [schema.model_dump() for schema in schemas]
+        payloads = [self._filter_unrestricted_data(schema, partial=False) for schema in schemas]
         dialect = self._get_dialect()
         supports_returning = bool(getattr(dialect, "insert_returning", False))
 
@@ -715,14 +715,18 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             )
 
             if supports_update_returning:
-                stmt = stmt.returning(self.model)
+                stmt = stmt.returning(self.model).execution_options(populate_existing=True)
                 result = await self.db.execute(stmt)
                 await self.db.flush()
                 return list(result.scalars().all())
 
             await self.db.execute(stmt)
             await self.db.flush()
-            query = select(self.model).where(effective_condition)
+            query = (
+                select(self.model)
+                .where(effective_condition)
+                .execution_options(populate_existing=True)
+            )
             res = await self.db.execute(query)
             return list(res.scalars().all())
 
@@ -797,6 +801,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
                 .where(ids_condition, self.model.deleted_at.is_not(None))
                 .values(deleted_at=None)
                 .returning(self.model)
+                .execution_options(populate_existing=True)
             )
             result = await self.db.execute(stmt)
             await self.db.flush()
@@ -814,7 +819,11 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         stmt = update(self.model).where(target_condition).values(deleted_at=None)
         await self.db.execute(stmt)
         await self.db.flush()
-        query = select(self.model).where(target_condition)
+        query = (
+            select(self.model)
+            .where(target_condition)
+            .execution_options(populate_existing=True)
+        )
         res = await self.db.execute(query)
         return list(res.scalars().all())
 
