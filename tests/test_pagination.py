@@ -1,4 +1,6 @@
+import base64
 import datetime
+import json
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -6,9 +8,10 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import UUID, Column, DateTime, Integer, String, select
+from sqlalchemy import UUID, Boolean, Column, DateTime, Integer, String, select
 
 from zcore.config import settings
+from zcore.context.context import ctx
 from zcore.db.pagination import (
     CursorPagination,
     CursorParams,
@@ -16,7 +19,7 @@ from zcore.db.pagination import (
     PageNumberParams,
 )
 from zcore.db.setup import Base
-from zcore.exceptions.base import ValidationError
+from zcore.exceptions.base import ForbiddenError, ValidationError
 
 
 class PaginationTestModel(Base):
@@ -31,6 +34,25 @@ class PaginationUUIDTestModel(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name = Column(String)
     created_at = Column(DateTime)
+
+
+class CompositeCursorModel(Base):
+    __tablename__ = f"composite_cursor_{uuid.uuid4().hex[:6]}"
+    tenant_id = Column(Integer, primary_key=True)
+    id = Column(Integer, primary_key=True)
+    label = Column(String, nullable=False)
+
+
+class NullableScopedCursorModel(Base):
+    __tablename__ = f"nullable_scoped_cursor_{uuid.uuid4().hex[:6]}"
+    id = Column(Integer, primary_key=True)
+    priority = Column(Integer, nullable=True)
+    secret_rank = Column(Integer, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+
+    @classmethod
+    def scope_query(cls, query: Any) -> Any:
+        return query.where(cls.is_active.is_(True))
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -446,3 +468,169 @@ async def test_dynamic_pagination_params_bounding(db_session: Any) -> None:
             db_session, select(PaginationTestModel), c2, PaginationTestModel
         )
         assert res_c2.meta["size"] == 50
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_composite_primary_key(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            CompositeCursorModel(tenant_id=1, id=1, label="T1-1"),
+            CompositeCursorModel(tenant_id=1, id=2, label="T1-2"),
+            CompositeCursorModel(tenant_id=2, id=1, label="T2-1"),
+            CompositeCursorModel(tenant_id=2, id=2, label="T2-2"),
+        ]
+    )
+    await db_session.flush()
+
+    paginator = CursorPagination(cursor_field=None, order="asc")
+    page1 = await paginator.paginate(
+        db_session, select(CompositeCursorModel), CursorParams(size=2), CompositeCursorModel
+    )
+    assert [(r.tenant_id, r.id) for r in page1.data] == [(1, 1), (1, 2)]
+    assert page1.meta["has_more"] is True
+
+    page2 = await paginator.paginate(
+        db_session,
+        select(CompositeCursorModel),
+        CursorParams(size=2, cursor=page1.meta["next_cursor"]),
+        CompositeCursorModel,
+    )
+    assert [(r.tenant_id, r.id) for r in page2.data] == [(2, 1), (2, 2)]
+    assert page2.meta["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_preserves_multi_column_query_ordering(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            PaginationTestModel(id=1, name="Alpha", created_at=datetime.datetime.now()),
+            PaginationTestModel(id=2, name="Alpha", created_at=datetime.datetime.now()),
+            PaginationTestModel(id=3, name="Beta", created_at=datetime.datetime.now()),
+            PaginationTestModel(id=4, name="Beta", created_at=datetime.datetime.now()),
+        ]
+    )
+    await db_session.flush()
+
+    ordered_query = select(PaginationTestModel).order_by(
+        PaginationTestModel.name.asc(), PaginationTestModel.id.desc()
+    )
+    paginator = CursorPagination(cursor_field=None, order="asc")
+
+    page1 = await paginator.paginate(
+        db_session, ordered_query, CursorParams(size=2), PaginationTestModel
+    )
+    assert [(r.name, r.id) for r in page1.data] == [("Alpha", 2), ("Alpha", 1)]
+    assert page1.meta["has_more"] is True
+
+    page2 = await paginator.paginate(
+        db_session,
+        ordered_query,
+        CursorParams(size=2, cursor=page1.meta["next_cursor"]),
+        PaginationTestModel,
+    )
+    assert [(r.name, r.id) for r in page2.data] == [("Beta", 4), ("Beta", 3)]
+    assert page2.meta["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_pagination_rejects_restricted_user_sort_and_cursor_field(db_session: Any) -> None:
+    with ctx.scope(restricted_fields={"name"}, action="listview"):
+        with pytest.raises(ForbiddenError, match="Sorting by restricted field"):
+            await PageNumberPagination().paginate(
+                db_session,
+                select(PaginationTestModel),
+                PageNumberParams(sort_by="name"),
+                PaginationTestModel,
+            )
+
+        with pytest.raises(ForbiddenError, match="Cursor pagination on restricted field"):
+            await CursorPagination().paginate(
+                db_session,
+                select(PaginationTestModel),
+                CursorParams(cursor_field="name"),
+                PaginationTestModel,
+            )
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_redacts_restricted_internal_sort_and_resolves_by_pk(
+    db_session: Any,
+) -> None:
+    db_session.add_all(
+        [
+            NullableScopedCursorModel(id=1, priority=1, secret_rank=100, is_active=True),
+            NullableScopedCursorModel(id=2, priority=1, secret_rank=300, is_active=True),
+            NullableScopedCursorModel(id=3, priority=1, secret_rank=200, is_active=True),
+        ]
+    )
+    await db_session.flush()
+
+    query = NullableScopedCursorModel.scope_query(
+        select(NullableScopedCursorModel)
+    ).order_by(NullableScopedCursorModel.secret_rank.desc())
+    paginator = CursorPagination(cursor_field=None, order="desc")
+
+    with ctx.scope(restricted_fields={"secret_rank"}):
+        page1 = await paginator.paginate(
+            db_session, query, CursorParams(size=2), NullableScopedCursorModel
+        )
+        assert [r.id for r in page1.data] == [2, 3]
+        cursor_token = page1.meta["next_cursor"]
+        assert cursor_token is not None
+
+        padded = cursor_token + "=" * ((4 - len(cursor_token) % 4) % 4)
+        decoded_payload = json.loads(base64.urlsafe_b64decode(padded.encode()).decode())
+        assert "secret_rank" not in decoded_payload.get("values", {})
+        assert decoded_payload["value"] is None
+
+        page2 = await paginator.paginate(
+            db_session,
+            query,
+            CursorParams(size=2, cursor=cursor_token),
+            NullableScopedCursorModel,
+        )
+        assert [r.id for r in page2.data] == [1]
+
+        boundary = await db_session.get(NullableScopedCursorModel, 3)
+        boundary.is_active = False
+        await db_session.flush()
+
+        with pytest.raises(ValidationError, match="boundary record is unavailable"):
+            await paginator.paginate(
+                db_session,
+                query,
+                CursorParams(size=2, cursor=cursor_token),
+                NullableScopedCursorModel,
+            )
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_nullable_column_nulls_last(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            NullableScopedCursorModel(id=1, priority=10, secret_rank=1, is_active=True),
+            NullableScopedCursorModel(id=2, priority=None, secret_rank=1, is_active=True),
+            NullableScopedCursorModel(id=3, priority=20, secret_rank=1, is_active=True),
+            NullableScopedCursorModel(id=4, priority=None, secret_rank=1, is_active=True),
+        ]
+    )
+    await db_session.flush()
+
+    paginator = CursorPagination(cursor_field="priority", order="desc")
+    page1 = await paginator.paginate(
+        db_session,
+        select(NullableScopedCursorModel),
+        CursorParams(size=3),
+        NullableScopedCursorModel,
+    )
+    assert [r.id for r in page1.data] == [3, 1, 4]
+    assert page1.meta["has_more"] is True
+
+    page2 = await paginator.paginate(
+        db_session,
+        select(NullableScopedCursorModel),
+        CursorParams(size=3, cursor=page1.meta["next_cursor"]),
+        NullableScopedCursorModel,
+    )
+    assert [r.id for r in page2.data] == [2]
+    assert page2.meta["has_more"] is False

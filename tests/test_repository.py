@@ -8,13 +8,14 @@ import pytest
 import pytest_asyncio
 from pydantic import BaseModel
 from sqlalchemy import Column, Date, Integer, String
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import Mapped, load_only, mapped_column
 
 from zcore.context.context import ctx
 from zcore.db.pagination import CursorParams, PageNumberParams
 from zcore.db.repository import BaseRepository
 from zcore.db.search import FilterItem, SearchRequest
 from zcore.db.setup import Base
+from zcore.db.soft_delete import SoftDeleteMixin
 from zcore.exceptions.base import ForbiddenError, ValidationError
 
 
@@ -81,6 +82,40 @@ class CompositeUpdateSchema(BaseModel):
 class CompositeRepository(BaseRepository[CompositePartitionModel]):
     def __init__(self, db: Any) -> None:
         super().__init__(CompositePartitionModel, db)
+
+
+class AliasedOrmAttrModel(Base):
+    __tablename__ = f"aliased_orm_{uuid.uuid4().hex[:6]}"
+    item_id: Mapped[int] = mapped_column("db_item_id", Integer, primary_key=True, autoincrement=True)
+    display_name: Mapped[str] = mapped_column("db_name", String, nullable=False)
+
+
+class AliasedOrmCreateSchema(BaseModel):
+    display_name: str
+
+
+class AliasedOrmUpdateSchema(BaseModel):
+    display_name: str
+
+
+class AliasedOrmRepository(BaseRepository[AliasedOrmAttrModel]):
+    def __init__(self, db: Any) -> None:
+        super().__init__(AliasedOrmAttrModel, db)
+
+
+class SoftDeleteSyncModel(Base, SoftDeleteMixin):
+    __tablename__ = f"soft_del_sync_{uuid.uuid4().hex[:6]}"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class SoftDeleteSyncCreateSchema(BaseModel):
+    name: str
+
+
+class SoftDeleteSyncRepository(BaseRepository[SoftDeleteSyncModel]):
+    def __init__(self, db: Any) -> None:
+        super().__init__(SoftDeleteSyncModel, db)
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -636,3 +671,117 @@ async def test_repo_composite_primary_key_crud(db_session: Any) -> None:
     deleted_multi = await repo.delete_multi([(2, d2)])
     assert len(deleted_multi) == 1
     assert await repo.get(repo._build_pk_condition((2, d2))) is None
+
+
+@pytest.mark.anyio
+async def test_repo_write_filters_context_restricted_fields(db_session: Any) -> None:
+    repo = RepoTestRepository(db_session)
+
+    with ctx.scope(action="create", restricted_fields={"description"}):
+        single = await repo.create(
+            RepoTestCreateSchema(name="RestrictedCreate", description="SecretPayload")
+        )
+        assert single.description is None
+
+        bulk = await repo.create_multi(
+            [RepoTestCreateSchema(name="RestrictedBulk", description="SecretPayload")],
+            refresh=True,
+        )
+        assert bulk[0].description is None
+
+    unrestricted = await repo.create(
+        RepoTestCreateSchema(name="BaseName", description="OriginalKeep")
+    )
+
+    with ctx.scope(action="update", restricted_fields={"description"}):
+        updated_single = await repo.update(
+            unrestricted.id,
+            RepoTestUpdateSchema(name="NewName", description="InjectedSecret"),
+            partial=False,
+        )
+        assert updated_single is not None
+        assert updated_single.name == "NewName"
+        assert updated_single.description == "OriginalKeep"
+
+        updated_bulk = await repo.update_multi(
+            {unrestricted.id: RepoTestUpdateSchema(name="BulkName", description="InjectedSecret")},
+            partial=False,
+        )
+        assert updated_bulk[0].name == "BulkName"
+        assert updated_bulk[0].description == "OriginalKeep"
+
+
+@pytest.mark.anyio
+async def test_repo_exist_by_pk_and_get_by_pk(db_session: Any) -> None:
+    single_repo = RepoTestRepository(db_session)
+    created = await single_repo.create(RepoTestCreateSchema(name="PKCheck"))
+    assert await single_repo.exist_by_pk(created.id) is True
+    assert await single_repo.exist_by_pk(999999) is False
+    fetched = await single_repo.get_by_pk(created.id)
+    assert fetched is not None and fetched.name == "PKCheck"
+
+    comp_repo = CompositeRepository(db_session)
+    d1 = date(2026, 12, 1)
+    await comp_repo.create(CompositeCreateSchema(id=10, operation_date=d1, message="CompPK"))
+    assert await comp_repo.exist_by_pk((10, d1)) is True
+    assert await comp_repo.exist_by_pk({"id": 10, "operation_date": "2026-12-01"}) is True
+    assert await comp_repo.exist_by_pk((10, date(2026, 12, 2))) is False
+    comp_fetched = await comp_repo.get_by_pk((10, "2026-12-01"))
+    assert comp_fetched is not None and comp_fetched.message == "CompPK"
+
+
+@pytest.mark.anyio
+async def test_repo_distinct_orm_attr_key_from_column_name(db_session: Any) -> None:
+    repo = AliasedOrmRepository(db_session)
+    assert repo.pk_keys == ("item_id",)
+    assert repo.pk_key == "item_id"
+    assert repo.pk_names == ("db_item_id",)
+    assert repo.cursor_field == "item_id"
+
+    item1 = await repo.create(AliasedOrmCreateSchema(display_name="Alpha"))
+    item2 = await repo.create(AliasedOrmCreateSchema(display_name="Beta"))
+
+    fetched = await repo.get_by_pk({"item_id": item1.item_id})
+    assert fetched is not None and fetched.display_name == "Alpha"
+
+    page = await repo.get_list(
+        pagination=PageNumberParams(page=1, size=10, sort_by="display_name", sort_order="asc")
+    )
+    assert [i.display_name for i in page.data] == ["Alpha", "Beta"]
+
+    cursor_page1 = await repo.get_list(pagination=CursorParams(size=1, order="asc"))
+    assert len(cursor_page1.data) == 1
+    assert cursor_page1.data[0].item_id == item1.item_id
+
+    cursor_page2 = await repo.get_list(
+        pagination=CursorParams(size=1, order="asc", cursor=cursor_page1.meta["next_cursor"])
+    )
+    assert len(cursor_page2.data) == 1
+    assert cursor_page2.data[0].item_id == item2.item_id
+
+    updated = await repo.update(item1.item_id, AliasedOrmUpdateSchema(display_name="AlphaUpdated"))
+    assert updated is not None and updated.display_name == "AlphaUpdated"
+
+    deleted = await repo.delete(item2.item_id)
+    assert deleted is not None and await repo.exist_by_pk(item2.item_id) is False
+
+
+@pytest.mark.anyio
+async def test_repo_soft_delete_multi_and_restore_multi_sync_identity_map(db_session: Any) -> None:
+    repo = SoftDeleteSyncRepository(db_session)
+    item1 = await repo.create(SoftDeleteSyncCreateSchema(name="Loaded1"))
+    item2 = await repo.create(SoftDeleteSyncCreateSchema(name="Loaded2"))
+
+    assert await repo.restore(item1.id) is None
+
+    deleted = await repo.delete_multi([item1.id, item2.id], force=False)
+    assert len(deleted) == 2
+    assert all(obj.is_deleted for obj in deleted)
+    assert item1.is_deleted is True
+    assert item2.is_deleted is True
+
+    restored = await repo.restore_multi([item1.id, item2.id])
+    assert len(restored) == 2
+    assert all(not obj.is_deleted for obj in restored)
+    assert item1.is_deleted is False
+    assert item2.is_deleted is False
