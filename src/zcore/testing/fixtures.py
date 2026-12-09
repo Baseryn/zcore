@@ -93,18 +93,21 @@ class ContainerSandbox(ZTestFixture):
         self._singletons: dict[Any, Any] = {}
         self._scoped: dict[Any, Any] = {}
         self._factories: dict[Any, Any] = {}
+        self._sig_cache: dict[Any, Any] = {}
 
     async def setUp(self) -> None:
         """Take an immutable snapshot of active container bindings."""
         self._singletons = dict(container._singletons)
         self._scoped = dict(container._scoped_definitions)
         self._factories = dict(container._factories)
+        self._sig_cache = dict(container._dependency_signature_cache)
 
     async def tearDown(self) -> None:
         """Restore container bindings to their pre-test state."""
         container._singletons = self._singletons
         container._scoped_definitions = self._scoped
         container._factories = self._factories
+        container._dependency_signature_cache = self._sig_cache
 
 
 class EventDispatcherSandbox(ZTestFixture):

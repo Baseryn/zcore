@@ -83,6 +83,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         default_page_size: Fallback record count when not specified in query requests.
         search_include_count: Whether search endpoint pagination executes a total count query.
         lookup_include_count: Whether lookup endpoint pagination executes a total count query.
+        expose_restricted_meta: Whether `/_schema` includes resource-scoped restricted field names
+            in response metadata. Defaults to True.
         service: Business service callable class.
         pk_type: Optional explicit primary key type or sequence of types. If None, auto-resolved
             from model metadata.
@@ -107,6 +109,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
     default_page_size: int | None = None
     search_include_count: bool = True
     lookup_include_count: bool = False
+    expose_restricted_meta: bool = True
     service: Any = None
     pk_type: type[Any] | tuple[type[Any], ...] | None = None
 
@@ -1068,6 +1071,46 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         self.register_custom_routes()
         self._sort_routes()
 
+    def _get_resource_restricted_fields(self) -> list[str]:
+        """Filter active context restrictions to paths relevant to this router's resource."""
+        restricted = ctx.restricted_fields
+        if not restricted:
+            return []
+
+        prefixes: set[str] = set()
+        field_names: set[str] = set()
+
+        if getattr(self, "model", None) is not None:
+            for attr in ("__tablename__", "__name__", "__model__"):
+                val = getattr(self.model, attr, None)
+                if isinstance(val, str) and val:
+                    prefixes.add(val.lower())
+            try:
+                field_names.update(k.lower() for k in get_valid_column_keys(inspect(self.model)))
+            except Exception:
+                pass
+
+        for schema_cls in (
+            self.create_schema,
+            self.update_schema,
+            self.schema_out,
+            self.lookup_schema,
+        ):
+            if schema_cls is None:
+                continue
+            model_alias = getattr(schema_cls, "__model__", None)
+            if isinstance(model_alias, str) and model_alias.strip():
+                prefixes.add(model_alias.strip().lower())
+            field_names.update(k.lower() for k in getattr(schema_cls, "model_fields", {}))
+
+        matched: list[str] = []
+        for entry in restricted:
+            low = entry.lower()
+            head = low.split(".", 1)[0]
+            if head in prefixes or ("." not in low and head in field_names):
+                matched.append(entry)
+        return matched
+
     async def schema_endpoint(self, action: str | None = None) -> ResponseWrapper:
         """Resolve dynamic model JSON schemas pruned according to active security context.
 
@@ -1104,24 +1147,37 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
 
             with ctx.scope(action=normalized_action):
                 schema_data = target_schema.model_json_schema()
+                was_pruned = bool(ctx.get("_schema_pruned"))
 
-            return ResponseWrapper(
-                data=schema_data,
-                meta={
-                    "action": normalized_action,
-                    "restricted_fields": list(ctx.restricted_fields),
-                },
-            )
+            if was_pruned:
+                ctx.set("_schema_pruned", True)
+
+            meta: dict[str, Any] = {"action": normalized_action}
+            if self.expose_restricted_meta:
+                meta["restricted_fields"] = self._get_resource_restricted_fields()
+
+            return ResponseWrapper(data=schema_data, meta=meta)
 
         resolved_schemas: dict[str, Any] = {}
+        was_pruned = False
         for act_name, schema_cls in schemas.items():
             if schema_cls is not None:
                 with ctx.scope(action=act_name):
                     resolved_schemas[act_name] = schema_cls.model_json_schema()
+                    was_pruned = was_pruned or bool(ctx.get("_schema_pruned"))
+
+        if was_pruned:
+            ctx.set("_schema_pruned", True)
+
+        meta = (
+            {"restricted_fields": self._get_resource_restricted_fields()}
+            if self.expose_restricted_meta
+            else {}
+        )
 
         return ResponseWrapper(
             data=resolved_schemas,
-            meta={"restricted_fields": list(ctx.restricted_fields)},
+            meta=meta or None,
         )
 
     async def _resolve_partial_pk_record(
