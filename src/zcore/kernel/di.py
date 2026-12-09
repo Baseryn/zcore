@@ -36,6 +36,10 @@ _scoped_instances: ContextVar[dict[type[Any], Any] | None] = ContextVar(
     "scoped_instances", default=None
 )
 
+_UNWIRABLE_BUILTINS: frozenset[type[Any]] = frozenset(
+    {str, int, float, bool, bytes, bytearray, list, dict, set, tuple, frozenset, object}
+)
+
 
 class DIException(Exception):
     """Base exception for Dependency Injection errors in ZCore."""
@@ -237,7 +241,8 @@ class IoCContainer:
             The constructed object instance of type `T`.
 
         Raises:
-            DIException: If an unresolved string forward reference is encountered.
+            DIException: If an unresolved forward reference or unregistered builtin primitive
+                type is encountered.
             CircularDependencyError: If target_class is already present in the active resolution stack.
         """
         if isinstance(target_class, str):
@@ -248,6 +253,12 @@ class IoCContainer:
 
         if not inspect.isclass(target_class):
             return target_class
+
+        if target_class in _UNWIRABLE_BUILTINS:
+            raise DIException(
+                f"Cannot auto-wire builtin type '{target_class.__name__}'. "
+                "Provide a default value or register an explicit factory/instance."
+            )
 
         _stack = _stack or set()
         if target_class in _stack:

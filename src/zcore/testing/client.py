@@ -155,6 +155,10 @@ def setup_test_database(
             target_engine = db_manager._engine
 
         if target_engine is not None:
+            normalized_target_url = normalize_db_url(target_engine.url)
+            is_in_memory = (
+                ":memory:" in normalized_target_url or "mode=memory" in normalized_target_url
+            )
             try:
                 async with target_engine.begin() as conn:
                     if drop_first:
@@ -180,7 +184,7 @@ def setup_test_database(
                     if auto_create_default_partitions:
                         await conn.run_sync(_create_default_partitions, target_metadata)
             finally:
-                if engine is None and ":memory:" not in normalize_db_url(target_url):
+                if engine is None and not is_in_memory:
                     await target_engine.dispose()
 
     try:

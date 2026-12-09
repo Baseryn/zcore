@@ -4,9 +4,11 @@ This module coordinates password hashing (via Argon2id), JSON Web Token (JWT) li
 secure hexadecimal token generation, and cryptographic hashing digests under a single coherent interface.
 """
 
+import functools
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -24,12 +26,23 @@ from zcore.exceptions import AuthError
 
 logger = structlog.get_logger()
 
-# Dynamically construct Argon2 parameters from config settings with safe fallbacks
-_memory_cost = getattr(settings, "ARGON2_MEMORY_COST", 65536)  # 64 MB
-_time_cost = getattr(settings, "ARGON2_TIME_COST", 3)  # 3 iterations
-_parallelism = getattr(settings, "ARGON2_PARALLELISM", 4)  # 4 threads
 
-ph = PasswordHasher(memory_cost=_memory_cost, time_cost=_time_cost, parallelism=_parallelism)
+@functools.lru_cache(maxsize=4)
+def _build_password_hasher(memory_cost: int, time_cost: int, parallelism: int) -> PasswordHasher:
+    """Construct and cache an Argon2id PasswordHasher for the given cost parameters."""
+    return PasswordHasher(
+        memory_cost=memory_cost,
+        time_cost=time_cost,
+        parallelism=parallelism,
+    )
+
+
+def get_password_hasher() -> PasswordHasher:
+    """Resolve the active Argon2id PasswordHasher from dynamic framework settings."""
+    memory_cost = int(getattr(settings, "ARGON2_MEMORY_COST", 65536))
+    time_cost = int(getattr(settings, "ARGON2_TIME_COST", 3))
+    parallelism = int(getattr(settings, "ARGON2_PARALLELISM", 4))
+    return _build_password_hasher(memory_cost, time_cost, parallelism)
 
 
 class Security:
@@ -46,7 +59,7 @@ class Security:
             The computed Argon2id cryptographic hash string.
         """
         try:
-            return ph.hash(password)
+            return get_password_hasher().hash(password)
         except Exception as e:
             logger.error(f"Password hashing failed: {e}")
             raise RuntimeError("Cryptographic error while processing password.")
@@ -63,7 +76,7 @@ class Security:
             True if the candidate password matches the hash, False otherwise.
         """
         try:
-            return ph.verify(hashed_password, plain_password)
+            return get_password_hasher().verify(hashed_password, plain_password)
         except (VerifyMismatchError, InvalidHashError):
             return False
         except Exception as e:
@@ -165,3 +178,10 @@ class Security:
         expire_time = datetime.fromtimestamp(token_exp, tz=UTC)
         now = datetime.now(UTC)
         return now >= expire_time
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve module-level `ph` for backward compatibility."""
+    if name == "ph":
+        return get_password_hasher()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

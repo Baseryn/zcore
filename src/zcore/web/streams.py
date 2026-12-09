@@ -65,20 +65,39 @@ class StreamManager:
         client = self.redis_client
         if not client:
             return
+        pubsub: Any = None
         try:
-            self._pubsub = client.pubsub()
-            await self._pubsub.psubscribe("stream:user:*")
-            self._pubsub_task = asyncio.create_task(self._listen_to_redis())
+            pubsub = client.pubsub()
+            await pubsub.psubscribe("stream:user:*")
+            self._pubsub = pubsub
+            self._pubsub_task = asyncio.create_task(self._listen_to_redis(pubsub))
         except Exception as e:
+            if pubsub is not None:
+                try:
+                    await pubsub.close()
+                except Exception:
+                    pass
             logger.error(f"Failed to subscribe to Redis PubSub: {e}")
 
-    async def _listen_to_redis(self) -> None:
-        """Background loop reading and routing incoming PubSub messages."""
+    async def _listen_to_redis(self, pubsub: Any = None) -> None:
+        """Background loop reading and routing incoming PubSub messages.
+
+        Args:
+            pubsub: Dedicated Redis PubSub connection bound to this listener task.
+        """
+        active_pubsub = pubsub if pubsub is not None else self._pubsub
+        if active_pubsub is None:
+            return
         try:
-            async for message in self._pubsub.listen():
-                if message["type"] == "pmessage":
+            async for message in active_pubsub.listen():
+                msg_type = message.get("type")
+                if isinstance(msg_type, bytes):
+                    msg_type = msg_type.decode("utf-8", errors="ignore")
+                if msg_type == "pmessage":
                     channel = message["channel"]
-                    user_id_str = channel.split(":")[-1]
+                    if isinstance(channel, bytes):
+                        channel = channel.decode("utf-8")
+                    user_id_str = channel.split(":", 2)[-1]
                     data = json_loads(message["data"])
                     await self._local_publish(user_id_str, data)
         except asyncio.CancelledError:
@@ -86,13 +105,14 @@ class StreamManager:
         except Exception as e:
             logger.error(f"Error in Redis PubSub stream listener: {e}")
         finally:
-            if self._pubsub:
-                try:
-                    await self._pubsub.punsubscribe("stream:user:*")
-                    await self._pubsub.close()
-                    logger.debug("Redis PubSub connection safely released.")
-                except Exception as e:
-                    logger.error(f"Failed to release Redis PubSub connection: {e}")
+            if self._pubsub is active_pubsub:
+                self._pubsub = None
+            try:
+                await active_pubsub.punsubscribe("stream:user:*")
+                await active_pubsub.close()
+                logger.debug("Redis PubSub connection safely released.")
+            except Exception as e:
+                logger.error(f"Failed to release Redis PubSub connection: {e}")
 
     async def subscribe(self, user_id: Any) -> asyncio.Queue[Any]:
         """Subscribe a user, returning a bounded async listener queue.
@@ -136,9 +156,11 @@ class StreamManager:
                         if not self.users_queues[k]:
                             del self.users_queues[k]
 
-            if not self.users_queues and self._pubsub_task and not self._pubsub_task.done():
-                self._pubsub_task.cancel()
+            if not self.users_queues and self._pubsub_task:
+                if not self._pubsub_task.done():
+                    self._pubsub_task.cancel()
                 self._pubsub_task = None
+                self._pubsub = None
 
     @asynccontextmanager
     async def subscription(self, user_id: Any) -> AsyncGenerator[asyncio.Queue[Any], None]:

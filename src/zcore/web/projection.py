@@ -5,6 +5,7 @@ dynamic JSON schema generation, input validation, and response serialization
 filtering based on domain-isolated context restriction definitions.
 """
 
+import copy
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, model_serializer, model_validator
@@ -121,6 +122,9 @@ class Zchema(BaseModel):
         if not relative_paths:
             return json_schema
 
+        root_defs = json_schema.get("$defs")
+        defs_map = root_defs if isinstance(root_defs, dict) else {}
+
         def prune_schema(schema: dict[str, Any], paths: set[str]) -> None:
             if not isinstance(schema, dict) or not paths:
                 return
@@ -128,6 +132,31 @@ class Zchema(BaseModel):
             if "*" in paths:
                 schema.clear()
                 return
+
+            ref = schema.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                def_name = ref.split("/")[-1]
+                target_def = defs_map.get(def_name)
+                if isinstance(target_def, dict):
+                    resolved_copy = copy.deepcopy(target_def)
+                    schema.pop("$ref", None)
+                    for k, v in resolved_copy.items():
+                        schema.setdefault(k, v)
+
+            for combinator in ("anyOf", "oneOf", "allOf"):
+                branches = schema.get(combinator)
+                if isinstance(branches, list):
+                    for branch in branches:
+                        if isinstance(branch, dict) and branch.get("type") != "null":
+                            prune_schema(branch, paths)
+
+            items_schema = schema.get("items")
+            if isinstance(items_schema, dict):
+                prune_schema(items_schema, paths)
+
+            additional_props = schema.get("additionalProperties")
+            if isinstance(additional_props, dict):
+                prune_schema(additional_props, paths)
 
             properties = schema.get("properties")
             required = schema.get("required")
@@ -147,7 +176,7 @@ class Zchema(BaseModel):
                         nested_restrictions[key].add(remaining)
 
                 for key, remaining_paths in nested_restrictions.items():
-                    if key in properties:
+                    if key in properties and isinstance(properties[key], dict):
                         prune_schema(properties[key], remaining_paths)
 
         prune_schema(json_schema, relative_paths)
