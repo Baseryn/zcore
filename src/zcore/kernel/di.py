@@ -56,9 +56,14 @@ class CircularDependencyError(DIException):
 class _DependencySignature(list[type[Any]]):
     """Signature mapping preserving list-like inspection while caching parameter names."""
 
-    def __init__(self, kwargs_map: dict[str, type[Any]]) -> None:
+    def __init__(
+        self,
+        kwargs_map: dict[str, type[Any]],
+        optional_map: dict[str, type[Any]] | None = None,
+    ) -> None:
         super().__init__(kwargs_map.values())
         self.kwargs_map: dict[str, type[Any]] = kwargs_map
+        self.optional_map: dict[str, type[Any]] = optional_map or {}
 
 
 class IoCContainer:
@@ -275,6 +280,9 @@ class IoCContainer:
                         name: self.resolve(dep, _stack.copy())
                         for name, dep in cached_sig.kwargs_map.items()
                     }
+                    for name, dep in cached_sig.optional_map.items():
+                        if self.is_registered(dep):
+                            resolved_kwargs[name] = self.resolve(dep, _stack.copy())
                     return target_class(**resolved_kwargs)
                 resolved_args = [self.resolve(dep, _stack.copy()) for dep in cached_sig]
                 return target_class(*resolved_args)
@@ -290,12 +298,13 @@ class IoCContainer:
                 return target_class()
 
             try:
-                type_hints = get_type_hints(constructor)
+                type_hints = get_type_hints(constructor, include_extras=True)
             except Exception:
                 type_hints = {}
 
             sig = inspect.signature(constructor)
             dependencies_map: dict[str, type[Any]] = {}
+            optional_map: dict[str, type[Any]] = {}
 
             for name, param in sig.parameters.items():
                 if name == "self":
@@ -310,12 +319,16 @@ class IoCContainer:
                 annotation = self._unwrap_type(raw_annotation)
                 has_default = param.default is not inspect.Parameter.empty
 
-                if has_default and not self.is_registered(annotation):
-                    continue
+                if has_default:
+                    if not inspect.isclass(annotation) or annotation in _UNWIRABLE_BUILTINS:
+                        continue
+                    if not self.is_registered(annotation):
+                        optional_map[name] = annotation
+                        continue
 
                 dependencies_map[name] = annotation
 
-            sig_entry = _DependencySignature(dependencies_map)
+            sig_entry = _DependencySignature(dependencies_map, optional_map)
             self._dependency_signature_cache[target_class] = sig_entry
 
             resolved_kwargs = {
@@ -467,6 +480,11 @@ def background_task(func: Callable[..., Any]) -> Callable[..., Any]:
         bound_args = sig.bind_partial(*args, **kwargs)
         resolved_kwargs = dict(kwargs)
 
+        try:
+            type_hints = get_type_hints(func, include_extras=True)
+        except Exception:
+            type_hints = {}
+
         for param_name, param in sig.parameters.items():
             if param_name in bound_args.arguments:
                 continue
@@ -474,8 +492,9 @@ def background_task(func: Callable[..., Any]) -> Callable[..., Any]:
                 continue
             if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue
-            if param.annotation is not inspect.Parameter.empty:
-                annotation = container._unwrap_type(param.annotation)
+            raw_annotation = type_hints.get(param_name, param.annotation)
+            if raw_annotation is not inspect.Parameter.empty:
+                annotation = container._unwrap_type(raw_annotation)
                 resolved_kwargs[param_name] = container.resolve(annotation)
 
         return resolved_kwargs

@@ -116,7 +116,11 @@ class BaseAuth(Generic[T]):
                 return None
             raise AuthError(message="User inactive")
 
-        for field_name in type(user_data).model_fields:
+        schema_cls = type(user_data)
+        field_names = list(schema_cls.model_fields.keys()) + list(
+            schema_cls.model_computed_fields.keys()
+        )
+        for field_name in field_names:
             value = getattr(user_data, field_name)
             if field_name == "id":
                 ctx.user_id = value
@@ -124,5 +128,9 @@ class BaseAuth(Generic[T]):
                 ctx.restricted_fields = frozenset(value) if value else frozenset()
             else:
                 ctx.set(field_name, value)
+
+        if "all_restricted_fields" not in field_names and hasattr(user_data, "all_restricted_fields"):
+            restricted_val = getattr(user_data, "all_restricted_fields")
+            ctx.restricted_fields = frozenset(restricted_val) if restricted_val else frozenset()
 
         return cast(T | None, user_data)

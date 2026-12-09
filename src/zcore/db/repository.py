@@ -16,9 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 from sqlalchemy.orm.interfaces import ExecutableOption
 
+from zcore.context.context import ctx
 from zcore.db.pagination import CursorPagination, CursorParams, PageNumberPagination
 from zcore.db.setup import Base
-from zcore.db.utils import coerce_column_value, get_orm_attr_key
+from zcore.db.utils import coerce_column_value, get_orm_attr_key, is_field_restricted
 from zcore.utils.timezone import utc_now
 
 if TYPE_CHECKING:
@@ -120,6 +121,14 @@ class AbstractRepository(Generic[ModelType]):
     @cursor_field.setter
     def cursor_field(self, value: str | None) -> None:
         self._cursor_field = value
+
+    def _get_dialect(self) -> Any:
+        """Resolve the active SQLAlchemy dialect bound to the current session."""
+        try:
+            bind = self.db.get_bind()
+        except Exception:
+            bind = getattr(self.db, "bind", None)
+        return getattr(bind, "dialect", None)
 
     def _get_base_query(self) -> Select:
         """Construct the initial select statement for query operations.
@@ -475,6 +484,19 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
 class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
     """Mixin implementing data modification, persistence, and deletion lifecycles."""
 
+    def _filter_unrestricted_data(self, schema: BaseModel, partial: bool) -> dict[str, Any]:
+        """Dump schema payload while excluding fields restricted in the active context."""
+        data = schema.model_dump(exclude_unset=partial)
+        restricted = ctx.restricted_fields
+        if not restricted:
+            return data
+        action = ctx.get("action")
+        return {
+            field: value
+            for field, value in data.items()
+            if not is_field_restricted(field, self.model, restricted, action=action)
+        }
+
     async def create(self, schema: BaseModel, **extra_data: Any) -> ModelType:
         """Create a new database record from a validated creation schema and dynamic fields.
 
@@ -510,7 +532,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             return []
 
         payloads = [schema.model_dump() for schema in schemas]
-        dialect = getattr(getattr(self.db, "bind", None), "dialect", None)
+        dialect = self._get_dialect()
         supports_returning = bool(getattr(dialect, "insert_returning", False))
 
         if supports_returning:
@@ -544,7 +566,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             target: Model instance, primary key identifier, composite tuple, or composite mapping.
             schema: The Pydantic update schema containing modified parameters.
             partial: If True, applies modifications as a partial patch (ignoring unset fields).
-                If False, updates the record using all fields. Defaults to False.
+                If False, updates the record using all unrestricted fields. Defaults to False.
             **extra_data: Dynamic fields to merge with the primary payload.
 
         Returns:
@@ -557,7 +579,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             if not record:
                 return None
 
-        update_data = schema.model_dump(exclude_unset=partial)
+        update_data = self._filter_unrestricted_data(schema, partial)
         update_data.update(extra_data)
         for field, value in update_data.items():
             setattr(record, field, value)
@@ -574,7 +596,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         """Bulk update multiple scoped database records supporting single or composite keys.
 
         Fetches matching records through `_get_base_query` (respecting soft-delete and custom
-        `scope_query` filters), applies partial or full schema updates cleanly per instance,
+        `scope_query` filters), applies partial or full unrestricted schema updates cleanly per instance,
         and flushes changes within the active transaction.
 
         Args:
@@ -606,7 +628,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             if record is None:
                 continue
 
-            update_data = schema.model_dump(exclude_unset=partial)
+            update_data = self._filter_unrestricted_data(schema, partial)
             for field, value in update_data.items():
                 setattr(record, field, value)
             updated_map[pk_val] = record
@@ -651,7 +673,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         return record
 
     async def delete_multi(self, ids: Sequence[Any], force: bool = False) -> Sequence[ModelType]:
-        """Delete multiple records by primary keys supporting single and composite entities.
+        """Delete multiple scoped records by primary keys supporting single and composite entities.
 
         Args:
             ids: Sequence of primary keys, composite tuples, mappings, or model instances.
@@ -663,16 +685,32 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if not ids:
             return []
 
-        dialect = getattr(getattr(self.db, "bind", None), "dialect", None)
+        dialect = self._get_dialect()
         supports_returning = bool(getattr(dialect, "delete_returning", False))
         ids_condition = self._build_ids_condition(ids)
+
+        if not force:
+            scoped_pk_query = (
+                self._get_base_query().with_only_columns(*self.pks).where(ids_condition)
+            )
+            pk_rows = (await self.db.execute(scoped_pk_query)).all()
+            if not pk_rows:
+                return []
+            target_pks = list(
+                dict.fromkeys(
+                    row[0] if not self.is_composite_pk else tuple(row) for row in pk_rows
+                )
+            )
+            effective_condition = self._build_ids_condition(target_pks)
+        else:
+            effective_condition = ids_condition
 
         if not force and self._supports_soft_delete():
             supports_update_returning = bool(getattr(dialect, "update_returning", False))
             deletion_time = utc_now()
             stmt = (
                 update(self.model)
-                .where(ids_condition, self.model.deleted_at.is_(None))
+                .where(effective_condition, self.model.deleted_at.is_(None))
                 .values(deleted_at=deletion_time)
             )
 
@@ -684,12 +722,12 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
 
             await self.db.execute(stmt)
             await self.db.flush()
-            query = select(self.model).where(ids_condition)
+            query = select(self.model).where(effective_condition)
             res = await self.db.execute(query)
             return list(res.scalars().all())
 
         if supports_returning:
-            stmt = delete(self.model).where(ids_condition).returning(self.model)
+            stmt = delete(self.model).where(effective_condition).returning(self.model)
             result = await self.db.scalars(stmt)
             await self.db.flush()
             records = list(result.all())
@@ -698,11 +736,11 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
                     self.db.expunge(record)
             return records
         else:
-            query = select(self.model).where(ids_condition)
+            query = select(self.model).where(effective_condition)
             records_res = await self.db.execute(query)
             records = list(records_res.scalars().all())
             if records:
-                stmt = delete(self.model).where(ids_condition)
+                stmt = delete(self.model).where(effective_condition)
                 await self.db.execute(stmt)
                 await self.db.flush()
                 for record in records:
@@ -749,25 +787,34 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if not ids or not self._supports_soft_delete():
             return []
 
-        dialect = getattr(getattr(self.db, "bind", None), "dialect", None)
+        dialect = self._get_dialect()
         supports_update_returning = bool(getattr(dialect, "update_returning", False))
         ids_condition = self._build_ids_condition(ids)
 
-        stmt = (
-            update(self.model)
-            .where(ids_condition, self.model.deleted_at.is_not(None))
-            .values(deleted_at=None)
-        )
-
         if supports_update_returning:
-            stmt = stmt.returning(self.model)
+            stmt = (
+                update(self.model)
+                .where(ids_condition, self.model.deleted_at.is_not(None))
+                .values(deleted_at=None)
+                .returning(self.model)
+            )
             result = await self.db.execute(stmt)
             await self.db.flush()
             return list(result.scalars().all())
 
+        pk_query = select(*self.pks).where(ids_condition, self.model.deleted_at.is_not(None))
+        pk_rows = (await self.db.execute(pk_query)).all()
+        if not pk_rows:
+            return []
+        target_pks = list(
+            dict.fromkeys(row[0] if not self.is_composite_pk else tuple(row) for row in pk_rows)
+        )
+        target_condition = self._build_ids_condition(target_pks)
+
+        stmt = update(self.model).where(target_condition).values(deleted_at=None)
         await self.db.execute(stmt)
         await self.db.flush()
-        query = select(self.model).where(ids_condition)
+        query = select(self.model).where(target_condition)
         res = await self.db.execute(query)
         return list(res.scalars().all())
 

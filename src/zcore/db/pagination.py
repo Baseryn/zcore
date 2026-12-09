@@ -33,6 +33,20 @@ from zcore.utils.helpers import json_dumps, json_loads
 T = TypeVar("T")
 
 
+def _unwrap_order_clause(clause: Any) -> tuple[Any, str]:
+    """Unwrap nested SQLAlchemy order modifiers to extract the target column and direction."""
+    direction = "asc"
+    curr = clause
+    while hasattr(curr, "modifier") and hasattr(curr, "element"):
+        mod = getattr(curr, "modifier", None)
+        if mod is operators.desc_op:
+            direction = "desc"
+        elif mod is operators.asc_op:
+            direction = "asc"
+        curr = curr.element
+    return curr, direction
+
+
 class PaginatedResult(Generic[T]):
     """Standardized wrapper container housing paginated database entities and metadata.
 
@@ -211,7 +225,7 @@ class PageNumberPagination(BasePagination[T]):
             existing_order = list(getattr(query, "_order_by_clauses", ()))
             existing_keys: set[str] = set()
             for clause in existing_order:
-                elem = getattr(clause, "element", clause)
+                elem, _ = _unwrap_order_clause(clause)
                 elem_table = getattr(elem, "table", None)
                 if elem_table is not None and elem_table not in mapper.tables:
                     continue
@@ -472,9 +486,7 @@ class CursorPagination(BasePagination[T]):
         existing_specs: list[tuple[Any, str]] = []
         existing_seen_keys: set[str] = set()
         for clause in getattr(query, "_order_by_clauses", ()):
-            modifier = getattr(clause, "modifier", None)
-            direction = "desc" if modifier is operators.desc_op else "asc"
-            elem = getattr(clause, "element", clause)
+            elem, direction = _unwrap_order_clause(clause)
             elem_table = getattr(elem, "table", None)
             if elem_table is not None and elem_table not in mapper.tables:
                 continue
