@@ -2,8 +2,8 @@
 
 This module provides pagination strategies for relational query outputs. It supports
 both Page-Number (Offset-based) pagination and high-performance Cursor (Keyset-based)
-pagination with base64 encoded metadata, integrating with dynamic configuration boundaries
-and inspecting declarative model primary keys dynamically.
+pagination with base64 encoded metadata, integrating with dynamic configuration boundaries,
+security restriction checks, and inspecting declarative model primary keys dynamically.
 """
 
 import base64
@@ -14,14 +14,20 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from sqlalchemy import and_, func, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select, operators
 
 from zcore.config import settings
-from zcore.db.utils import coerce_column_value
-from zcore.exceptions.base import ValidationError
+from zcore.context.context import ctx
+from zcore.db.utils import (
+    coerce_column_value,
+    get_orm_attr_key,
+    get_valid_column_keys,
+    is_field_restricted,
+)
+from zcore.exceptions.base import ForbiddenError, ValidationError
 from zcore.utils.helpers import json_dumps, json_loads
 
 T = TypeVar("T")
@@ -64,19 +70,12 @@ class PageNumberParams(BaseModel):
     sort_by: str | None = None
     sort_order: Literal["asc", "desc"] = "asc"
     include_count: bool = True
+    _max_size: int | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _validate_and_bound_size(self) -> "PageNumberParams":
-        default_size = getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = getattr(settings, "PAGINATION_MAX_SIZE", 100)
-
-        if self.size is None:
-            self.size = default_size
-        elif self.size < 1:
+        if self.size is not None and self.size < 1:
             self.size = 1
-        elif self.size > max_size:
-            self.size = max_size
-
         return self
 
 
@@ -95,19 +94,12 @@ class CursorParams(BaseModel):
     size: int | None = None
     cursor_field: str | None = None
     order: Literal["asc", "desc"] | str | None = None
+    _max_size: int | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _validate_and_bound_size(self) -> "CursorParams":
-        default_size = getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = getattr(settings, "PAGINATION_MAX_SIZE", 100)
-
-        if self.size is None:
-            self.size = default_size
-        elif self.size < 1:
+        if self.size is not None and self.size < 1:
             self.size = 1
-        elif self.size > max_size:
-            self.size = max_size
-
         return self
 
 
@@ -145,6 +137,20 @@ class PageNumberPagination(BasePagination[T]):
 
     params_class = PageNumberParams
 
+    def __init__(
+        self,
+        default_size: int | None = None,
+        max_size: int | None = None,
+    ) -> None:
+        """Initialize the PageNumberPagination engine.
+
+        Args:
+            default_size: Optional fallback page size override. Defaults to None.
+            max_size: Optional maximum page size cap override. Defaults to None.
+        """
+        self.default_size = default_size
+        self.max_size = max_size
+
     async def paginate(
         self, session: AsyncSession, query: Select, params: PageNumberParams, model: Any
     ) -> PaginatedResult[T]:
@@ -160,18 +166,33 @@ class PageNumberPagination(BasePagination[T]):
             An offset-based PaginatedResult container.
 
         Raises:
+            ForbiddenError: If `sort_by` targets a field restricted by `ctx.restricted_fields`.
             ValidationError: If the requested `sort_by` field does not exist on the target model.
         """
         page = params.page
-        raw_size = params.size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        size: int = int(raw_size) if raw_size is not None else 20
+        default_size = self.default_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
+        max_size = (
+            getattr(params, "_max_size", None)
+            or self.max_size
+            or getattr(settings, "PAGINATION_MAX_SIZE", 100)
+        )
+        raw_size = params.size if params.size is not None else default_size
+        size: int = min(max(int(raw_size), 1), int(max_size))
         offset = (page - 1) * size
 
         mapper = inspect(model)
         pk_cols = list(mapper.primary_key)
+        pk_keys = [get_orm_attr_key(mapper, col) for col in pk_cols]
 
         if params.sort_by:
-            valid_columns = {col.key for col in mapper.columns}
+            if is_field_restricted(
+                params.sort_by, model, ctx.restricted_fields, action=ctx.get("action")
+            ):
+                raise ForbiddenError(
+                    message=f"Sorting by restricted field '{params.sort_by}' is forbidden."
+                )
+
+            valid_columns = get_valid_column_keys(mapper)
             if params.sort_by not in valid_columns:
                 raise ValidationError(
                     message=f"Invalid sort field: '{params.sort_by}' on {model.__name__}"
@@ -180,20 +201,24 @@ class PageNumberPagination(BasePagination[T]):
             col = getattr(model, params.sort_by)
             order_fn = (lambda c: c.desc()) if params.sort_order == "desc" else (lambda c: c.asc())
             order_clauses = [order_fn(col)]
-            for pk_col in pk_cols:
-                if pk_col.key != params.sort_by:
-                    order_clauses.append(order_fn(pk_col))
+            for pk_key in pk_keys:
+                if pk_key != params.sort_by:
+                    order_clauses.append(order_fn(getattr(model, pk_key)))
             query = query.order_by(None).order_by(*order_clauses)
         else:
             existing_order = list(getattr(query, "_order_by_clauses", ()))
             existing_keys: set[str] = set()
             for clause in existing_order:
                 elem = getattr(clause, "element", clause)
-                elem_key = getattr(elem, "key", None)
+                elem_key = get_orm_attr_key(mapper, elem) if hasattr(elem, "table") else getattr(elem, "key", None)
                 if elem_key:
                     existing_keys.add(elem_key)
 
-            tie_breakers = [pk_col.asc() for pk_col in pk_cols if pk_col.key not in existing_keys]
+            tie_breakers = [
+                getattr(model, pk_key).asc()
+                for pk_key in pk_keys
+                if pk_key not in existing_keys
+            ]
             if tie_breakers:
                 query = query.order_by(*tie_breakers)
 
@@ -213,11 +238,11 @@ class PageNumberPagination(BasePagination[T]):
 
             paginated_query = query.offset(offset).limit(size)
             items_result = await session.execute(paginated_query)
-            items = list(items_result.scalars().all())
+            items = list(items_result.unique().scalars().all())
         else:
             paginated_query = query.offset(offset).limit(size + 1)
             items_result = await session.execute(paginated_query)
-            items = list(items_result.scalars().all())
+            items = list(items_result.unique().scalars().all())
 
             if len(items) > size:
                 items = items[:size]
@@ -239,7 +264,13 @@ class CursorPagination(BasePagination[T]):
 
     params_class = CursorParams
 
-    def __init__(self, cursor_field: str | None = None, order: str = "desc"):
+    def __init__(
+        self,
+        cursor_field: str | None = None,
+        order: str = "desc",
+        default_size: int | None = None,
+        max_size: int | None = None,
+    ):
         """Initialize the CursorPagination engine.
 
         Args:
@@ -247,9 +278,23 @@ class CursorPagination(BasePagination[T]):
                 If None, preserves existing query ordering or defaults to the model's
                 inspected primary key(s).
             order: The sorting order ('asc' or 'desc'). Defaults to "desc".
+            default_size: Optional fallback page size override. Defaults to None.
+            max_size: Optional maximum page size cap override. Defaults to None.
         """
         self.cursor_field = cursor_field
         self.order = order.lower() if order else "desc"
+        self.default_size = default_size
+        self.max_size = max_size
+
+    @staticmethod
+    def _get_dialect_name(session: AsyncSession) -> str:
+        """Resolve the active SQL dialect name from the database session."""
+        try:
+            bind = session.get_bind()
+            return str(getattr(getattr(bind, "dialect", None), "name", "")).lower()
+        except Exception:
+            bind = getattr(session, "bind", None)
+            return str(getattr(getattr(bind, "dialect", None), "name", "")).lower()
 
     @staticmethod
     def _serialize_cursor_value(value: Any) -> Any:
@@ -274,7 +319,7 @@ class CursorPagination(BasePagination[T]):
         self,
         last_item: Any,
         cursor_field: str | None,
-        pk_cols: tuple[Any, ...],
+        pk_keys: tuple[str, ...],
         keyset_specs: list[tuple[Any, str]],
     ) -> str:
         """Serialize and encode an entity's coordinate parameters to base64.
@@ -282,29 +327,29 @@ class CursorPagination(BasePagination[T]):
         Args:
             last_item: The boundary database model record to serialize.
             cursor_field: The resolved coordinate field key, or None.
-            pk_cols: Inspected SQLAlchemy primary key columns of the entity.
+            pk_keys: Ordered Python ORM attribute keys of the model primary key columns.
             keyset_specs: Ordered sequence of `(column_attr, direction)` tuples used for keyset.
 
         Returns:
             A base64 encoded URL-safe string representation of the cursor coordinate payload.
         """
-        pk_keys_set = {col.key for col in pk_cols}
+        pk_keys_set = set(pk_keys)
         is_simple_single_pk = (
-            len(pk_cols) == 1
+            len(pk_keys) == 1
             and len(keyset_specs) <= 2
-            and all(col.key == pk_cols[0].key or col.key == cursor_field for col, _ in keyset_specs)
+            and all(col.key == pk_keys[0] or col.key == cursor_field for col, _ in keyset_specs)
         )
 
         if is_simple_single_pk:
-            coord_key = cursor_field or pk_cols[0].key
+            coord_key = cursor_field or pk_keys[0]
             payload: dict[str, Any] = {
                 "value": self._serialize_cursor_value(getattr(last_item, coord_key, None)),
-                "pk": str(getattr(last_item, pk_cols[0].key, "")),
+                "pk": str(getattr(last_item, pk_keys[0], "")),
             }
         else:
             pks_payload = {
-                col.key: self._serialize_cursor_value(getattr(last_item, col.key, None))
-                for col in pk_cols
+                pk_key: self._serialize_cursor_value(getattr(last_item, pk_key, None))
+                for pk_key in pk_keys
             }
             extra_values = {
                 col.key: self._serialize_cursor_value(getattr(last_item, col.key, None))
@@ -364,7 +409,8 @@ class CursorPagination(BasePagination[T]):
         """Paginate results using encoded keyset cursors for single or composite primary keys.
 
         Preserves existing multi-column query ordering when no conflicting cursor field is
-        requested and appends primary key columns as deterministic tie-breakers.
+        requested, validates cursor fields against `ctx.restricted_fields`, handles nullable
+        columns deterministically, and appends primary key columns as tie-breakers.
 
         Args:
             session: The active asynchronous database session.
@@ -376,17 +422,26 @@ class CursorPagination(BasePagination[T]):
             A keyset-based PaginatedResult container.
 
         Raises:
+            ForbiddenError: If the cursor field targets a field restricted by `ctx.restricted_fields`.
             ValidationError: If the specified cursor_field or cursor payload is invalid
                 for the target database model.
         """
-        raw_size = params.size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        size: int = int(raw_size) if raw_size is not None else 20
+        default_size = self.default_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
+        max_size = (
+            getattr(params, "_max_size", None)
+            or self.max_size
+            or getattr(settings, "PAGINATION_MAX_SIZE", 100)
+        )
+        raw_size = params.size if params.size is not None else default_size
+        size: int = min(max(int(raw_size), 1), int(max_size))
         cursor_data = self._decode_cursor(params.cursor) if params.cursor else None
 
         mapper = inspect(model)
         pk_cols = tuple(mapper.primary_key)
-        pk_keys = tuple(col.key for col in pk_cols)
-        valid_columns = {col.key for col in mapper.columns}
+        pk_keys = tuple(get_orm_attr_key(mapper, col) for col in pk_cols)
+        valid_columns = get_valid_column_keys(mapper)
+        restricted = ctx.restricted_fields
+        current_action = ctx.get("action")
 
         effective_order = (params.order or self.order or "desc").lower()
         if effective_order not in ("asc", "desc"):
@@ -400,39 +455,61 @@ class CursorPagination(BasePagination[T]):
             modifier = getattr(clause, "modifier", None)
             direction = "desc" if modifier is operators.desc_op else "asc"
             elem = getattr(clause, "element", clause)
-            elem_key = getattr(elem, "key", None)
+            elem_key = (
+                get_orm_attr_key(mapper, elem)
+                if hasattr(elem, "table")
+                else getattr(elem, "key", None)
+            )
             if elem_key and elem_key in valid_columns and elem_key not in existing_seen_keys:
                 existing_specs.append((getattr(model, elem_key), direction))
                 existing_seen_keys.add(elem_key)
 
         effective_cursor_field = params.cursor_field or self.cursor_field
-        if effective_cursor_field is not None and effective_cursor_field not in valid_columns:
-            raise ValidationError(
-                message=f"Invalid cursor field: '{effective_cursor_field}' on {model.__name__}"
-            )
+        if effective_cursor_field is not None:
+            if is_field_restricted(
+                effective_cursor_field, model, restricted, action=current_action
+            ):
+                raise ForbiddenError(
+                    message=f"Cursor pagination on restricted field '{effective_cursor_field}' is forbidden."
+                )
+            if effective_cursor_field not in valid_columns:
+                raise ValidationError(
+                    message=f"Invalid cursor field: '{effective_cursor_field}' on {model.__name__}"
+                )
 
         if effective_cursor_field is not None:
             if existing_specs and existing_specs[0][0].key == effective_cursor_field:
                 keyset_specs = list(existing_specs)
-                for col in pk_cols:
-                    if col.key not in existing_seen_keys:
-                        keyset_specs.append((getattr(model, col.key), effective_order))
+                for pk_key in pk_keys:
+                    if pk_key not in existing_seen_keys:
+                        keyset_specs.append((getattr(model, pk_key), effective_order))
             else:
                 cursor_attr = getattr(model, effective_cursor_field)
                 keyset_specs = [(cursor_attr, effective_order)] + [
-                    (getattr(model, col.key), effective_order)
-                    for col in pk_cols
-                    if col.key != effective_cursor_field
+                    (getattr(model, pk_key), effective_order)
+                    for pk_key in pk_keys
+                    if pk_key != effective_cursor_field
                 ]
         elif existing_specs:
             keyset_specs = list(existing_specs)
-            for col in pk_cols:
-                if col.key not in existing_seen_keys:
-                    keyset_specs.append((getattr(model, col.key), effective_order))
+            for pk_key in pk_keys:
+                if pk_key not in existing_seen_keys:
+                    keyset_specs.append((getattr(model, pk_key), effective_order))
         else:
             if len(pk_cols) == 1:
                 effective_cursor_field = pk_keys[0]
-            keyset_specs = [(getattr(model, col.key), effective_order) for col in pk_cols]
+            keyset_specs = [(getattr(model, pk_key), effective_order) for pk_key in pk_keys]
+
+        for col_attr, _ in keyset_specs:
+            if col_attr.key not in pk_keys and is_field_restricted(
+                col_attr.key, model, restricted, action=current_action
+            ):
+                raise ForbiddenError(
+                    message=f"Cursor pagination on restricted field '{col_attr.key}' is forbidden."
+                )
+
+        dialect_name = self._get_dialect_name(session)
+        supports_nulls_last = dialect_name != "mysql"
 
         if cursor_data:
             raw_pk = cursor_data["pks"] if "pks" in cursor_data else cursor_data.get("pk")
@@ -440,26 +517,30 @@ class CursorPagination(BasePagination[T]):
                 raise ValidationError(message="Malformed cursor parameter provided.")
 
             if len(pk_cols) == 1:
+                pk_col = pk_cols[0]
+                pk_key = pk_keys[0]
                 if isinstance(raw_pk, dict):
-                    col_key = pk_cols[0].key
-                    col_name = pk_cols[0].name
-                    if col_key in raw_pk:
-                        raw_pk_map = {col_key: raw_pk[col_key]}
-                    elif col_name in raw_pk:
-                        raw_pk_map = {col_key: raw_pk[col_name]}
+                    if pk_key in raw_pk:
+                        raw_pk_map = {pk_key: raw_pk[pk_key]}
+                    elif pk_col.key in raw_pk:
+                        raw_pk_map = {pk_key: raw_pk[pk_col.key]}
+                    elif pk_col.name in raw_pk:
+                        raw_pk_map = {pk_key: raw_pk[pk_col.name]}
                     else:
                         raise ValidationError(message="Malformed cursor parameter provided.")
                 else:
-                    raw_pk_map = {pk_cols[0].key: raw_pk}
+                    raw_pk_map = {pk_key: raw_pk}
             else:
                 if not isinstance(raw_pk, dict):
                     raise ValidationError(message="Malformed cursor parameter provided.")
                 raw_pk_map = {}
-                for col in pk_cols:
-                    if col.key in raw_pk:
-                        raw_pk_map[col.key] = raw_pk[col.key]
-                    elif col.name in raw_pk:
-                        raw_pk_map[col.key] = raw_pk[col.name]
+                for pk_col, pk_key in zip(pk_cols, pk_keys, strict=True):
+                    if pk_key in raw_pk:
+                        raw_pk_map[pk_key] = raw_pk[pk_key]
+                    elif pk_col.key in raw_pk:
+                        raw_pk_map[pk_key] = raw_pk[pk_col.key]
+                    elif pk_col.name in raw_pk:
+                        raw_pk_map[pk_key] = raw_pk[pk_col.name]
                     else:
                         raise ValidationError(message="Malformed cursor parameter provided.")
 
@@ -488,9 +569,26 @@ class CursorPagination(BasePagination[T]):
             for i, ((k_col, k_dir), k_val) in enumerate(
                 zip(keyset_specs, keyset_vals, strict=True)
             ):
-                if k_val is None:
+                is_nullable = bool(getattr(k_col, "nullable", True))
+                cmp_expr: Any = None
+
+                if supports_nulls_last or k_dir == "desc":
+                    if k_val is not None:
+                        base_cmp = (k_col < k_val) if k_dir == "desc" else (k_col > k_val)
+                        cmp_expr = (
+                            or_(base_cmp, k_col.is_(None))
+                            if (is_nullable and supports_nulls_last)
+                            else base_cmp
+                        )
+                else:
+                    if k_val is None:
+                        cmp_expr = k_col.isnot(None)
+                    else:
+                        cmp_expr = k_col > k_val
+
+                if cmp_expr is None:
                     continue
-                cmp_expr = (k_col < k_val) if k_dir == "desc" else (k_col > k_val)
+
                 if i == 0:
                     clauses.append(cmp_expr)
                 else:
@@ -508,14 +606,17 @@ class CursorPagination(BasePagination[T]):
                 query = query.where(or_(*clauses) if len(clauses) > 1 else clauses[0])
 
         query = query.order_by(None)
-        order_clauses = [
-            col.desc() if direction == "desc" else col.asc() for col, direction in keyset_specs
-        ]
+        order_clauses: list[Any] = []
+        for col, direction in keyset_specs:
+            order_expr = col.desc() if direction == "desc" else col.asc()
+            if supports_nulls_last and getattr(col, "nullable", True):
+                order_expr = order_expr.nulls_last()
+            order_clauses.append(order_expr)
         query = query.order_by(*order_clauses)
 
         paginated_query = query.limit(size + 1)
         items_result = await session.execute(paginated_query)
-        items = list(items_result.scalars().all())
+        items = list(items_result.unique().scalars().all())
 
         has_more = len(items) > size
         next_cursor = None
@@ -523,7 +624,7 @@ class CursorPagination(BasePagination[T]):
         if has_more:
             items = items[:size]
             next_cursor = self._encode_cursor(
-                items[-1], effective_cursor_field, pk_cols, keyset_specs
+                items[-1], effective_cursor_field, pk_keys, keyset_specs
             )
 
         meta = {"next_cursor": next_cursor, "has_more": has_more, "size": size}

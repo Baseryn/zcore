@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal, TypeVar
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import String, and_, asc, cast, desc, inspect, not_, or_, select, tuple_
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.sql import Select
@@ -20,7 +20,7 @@ from sqlalchemy.sql import Select
 from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.setup import Base
-from zcore.db.utils import coerce_column_value
+from zcore.db.utils import coerce_column_value, get_valid_column_keys, is_field_restricted
 from zcore.exceptions.base import ForbiddenError, ValidationError
 
 ModelType = TypeVar("ModelType", bound=Base)
@@ -114,7 +114,7 @@ class SearchRequest(BaseModel):
     include: list[str] | None = []
     sort: list[SortItem] | None = []
     size: int | None = None
-    page: int = 1
+    page: int = Field(default=1, ge=1)
     cursor: str | None = None
 
     @model_validator(mode="after")
@@ -124,15 +124,8 @@ class SearchRequest(BaseModel):
                 "Cannot combine 'cursor' with 'page' > 1. Choose either keyset (cursor) or offset (page) pagination."
             )
 
-        default_size = getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = getattr(settings, "PAGINATION_MAX_SIZE", 100)
-
-        if self.size is None:
-            self.size = default_size
-        elif self.size < 1:
+        if self.size is not None and self.size < 1:
             self.size = 1
-        elif self.size > max_size:
-            self.size = max_size
 
         return self
 
@@ -189,19 +182,7 @@ class SearchEngine:
         Returns:
             True if the target path matches or falls within a restricted prefix, False otherwise.
         """
-        if not restricted_set:
-            return False
-
-        normalized_path = path.lower()
-        for restricted in restricted_set:
-            normalized_restricted = restricted.lower()
-
-            if normalized_path == normalized_restricted:
-                return True
-            if normalized_path.startswith(normalized_restricted + "."):
-                return True
-
-        return False
+        return is_field_restricted(path, self.model, restricted_set, action=ctx.get("action"))
 
     def _validate_request(self, search_in: SearchRequest) -> None:
         """Validate search inputs against depth limits and context security policies.
@@ -215,7 +196,7 @@ class SearchEngine:
                 does not exist on the target schemas.
         """
         restricted = set(ctx.restricted_fields)
-        valid_columns = {col.key for col in self.mapper.columns}
+        valid_columns = get_valid_column_keys(self.mapper)
         max_depth = self.max_depth
 
         if search_in.include:
@@ -292,7 +273,7 @@ class SearchEngine:
                 )
 
             if i == len(parts) - 1:
-                valid_columns = {col.key for col in inspect(current_model).columns}
+                valid_columns = get_valid_column_keys(inspect(current_model))
                 if part not in valid_columns:
                     raise ValidationError(
                         message=f"Invalid filter field: '{part}' on {current_model.__name__}"
@@ -734,6 +715,9 @@ class SearchEngine:
             A securely configured, size-bounded SQLAlchemy SELECT statement.
         """
         query = self.build_base_query(search_in)
-        page_size = search_in.size or 20
+        default_size = getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
+        max_size = getattr(settings, "PAGINATION_MAX_SIZE", 100)
+        raw_size = search_in.size if search_in.size is not None else default_size
+        page_size = min(max(int(raw_size), 1), int(max_size))
         offset = (search_in.page - 1) * page_size
         return query.offset(offset).limit(page_size)
