@@ -100,6 +100,67 @@ async def test_dispatch_sync_and_async(event_name: str) -> None:
 
 
 @pytest.mark.anyio
+async def test_sequential_dispatch_is_default_and_preserves_order() -> None:
+    dispatcher = EventDispatcher()
+    timeline: list[str] = []
+
+    async def first() -> str:
+        timeline.append("first_start")
+        await asyncio.sleep(0.02)
+        timeline.append("first_end")
+        return "first"
+
+    async def second() -> str:
+        timeline.append("second_start")
+        await asyncio.sleep(0.01)
+        timeline.append("second_end")
+        return "second"
+
+    dispatcher.subscribe("seq.evt", first)
+    dispatcher.subscribe("seq.evt", second)
+
+    results = await dispatcher.dispatch("seq.evt")
+    assert results == ["first", "second"]
+    assert timeline == ["first_start", "first_end", "second_start", "second_end"]
+
+
+@pytest.mark.anyio
+async def test_dispatch_per_call_concurrent_override() -> None:
+    dispatcher = EventDispatcher(concurrent_dispatch=False)
+
+    async def h1() -> int:
+        await asyncio.sleep(0.05)
+        return 1
+
+    async def h2() -> int:
+        await asyncio.sleep(0.05)
+        return 2
+
+    dispatcher.subscribe("override.evt", h1)
+    dispatcher.subscribe("override.evt", h2)
+
+    start_time = time.perf_counter()
+    results = await dispatcher.dispatch("override.evt", concurrent=True)
+    elapsed = time.perf_counter() - start_time
+
+    assert elapsed < 0.09
+    assert set(results) == {1, 2}
+
+
+@pytest.mark.anyio
+async def test_async_callable_object_handler_concurrent_dispatch() -> None:
+    class AsyncCallableHandler:
+        async def __call__(self, val: int) -> int:
+            return val * 3
+
+    dispatcher = EventDispatcher(concurrent_dispatch=True)
+    dispatcher.subscribe("callable.evt", AsyncCallableHandler())
+
+    results = await dispatcher.dispatch("callable.evt", 7)
+    assert results == [21]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("event_name", [f"err_{uuid.uuid4().hex[:6]}"])
 async def test_event_error_isolation(event_name: str) -> None:
     dispatcher = EventDispatcher()

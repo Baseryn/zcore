@@ -3,7 +3,7 @@ import uuid
 from abc import ABC
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Annotated, Any, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -24,6 +24,9 @@ from zcore.kernel.di import (
     container,
 )
 
+if TYPE_CHECKING:
+    class MissingForwardDependency:
+        pass
 
 class IService:
     pass
@@ -386,6 +389,33 @@ def test_auto_wire_injects_registered_dependency_with_optional_union() -> None:
 def test_auto_wire_skips_unregistered_optional_union() -> None:
     resolved = container.resolve(ServiceWithRegisteredDefault)
     assert resolved.service is None
+
+
+def test_auto_wire_scoped_optional_dependency_resolution() -> None:
+    container.register_scoped(IService, ServiceImpl)
+
+    resolved_outside = container.resolve(ServiceWithRegisteredDefault)
+    assert resolved_outside.service is None
+
+    with di_scope("optional-scope"):
+        resolved_inside = container.resolve(ServiceWithRegisteredDefault)
+        assert isinstance(resolved_inside.service, ServiceImpl)
+
+
+def test_auto_wire_rejects_unwirable_builtins_and_forward_refs() -> None:
+    class NeedsBuiltinStr:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    class NeedsUnresolvedForwardRef:
+        def __init__(self, dep: "MissingForwardDependency") -> None:
+            self.dep = dep
+
+    with pytest.raises(DIException, match="Cannot auto-wire builtin type 'str'"):
+        container.resolve(NeedsBuiltinStr)
+
+    with pytest.raises(DIException, match="unresolved forward reference 'MissingForwardDependency'"):
+        container.resolve(NeedsUnresolvedForwardRef)
 
 
 def test_resolve_scoped_outside_scope_raises_di_exception() -> None:
