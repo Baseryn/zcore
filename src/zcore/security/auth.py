@@ -120,12 +120,18 @@ class BaseAuth(Generic[T]):
         field_names = list(schema_cls.model_fields.keys()) + list(
             schema_cls.model_computed_fields.keys()
         )
+        reserved_ctx_keys = {"action", "_schema_pruned"}
         for field_name in field_names:
+            if field_name in reserved_ctx_keys:
+                continue
             value = getattr(user_data, field_name)
             if field_name == "id":
                 ctx.user_id = value
             elif field_name == "all_restricted_fields":
                 ctx.restricted_fields = frozenset(value) if value else frozenset()
+            elif field_name == "restricted_fields":
+                if "all_restricted_fields" not in field_names:
+                    ctx.restricted_fields = frozenset(value) if value else frozenset()
             else:
                 ctx.set(field_name, value)
 

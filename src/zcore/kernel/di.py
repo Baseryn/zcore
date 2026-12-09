@@ -18,6 +18,7 @@ from typing import (
     Any,
     Generic,
     TypeVar,
+    Union,
     get_args,
     get_origin,
     get_type_hints,
@@ -110,6 +111,21 @@ class IoCContainer:
             or in_active_scope
         )
 
+    def _is_resolvable_optional(self, interface: type[Any]) -> bool:
+        """Verify whether an optional dependency is both registered and resolvable in the current scope."""
+        unwrapped = self._unwrap_type(interface)
+        if unwrapped in self._singletons or unwrapped in self._factories:
+            return True
+        if _current_scope_id.get() is not None:
+            current_instances = _scoped_instances.get()
+            in_active_scope = current_instances is not None and unwrapped in current_instances
+            return (
+                in_active_scope
+                or unwrapped in self._scoped_definitions
+                or unwrapped is AsyncSession
+            )
+        return False
+
     @staticmethod
     def _unwrap_type(annotation: Any) -> Any:
         """Recursively unwrap Annotated, Optional, and Union types to extract the target type.
@@ -124,10 +140,7 @@ class IoCContainer:
         if origin is Annotated:
             return IoCContainer._unwrap_type(get_args(annotation)[0])
 
-        is_union = origin is not None and (
-            origin is types.UnionType or str(origin) in ("typing.Union", "<class 'union'>")
-        )
-        if is_union:
+        if origin is Union or origin is types.UnionType:
             args = [arg for arg in get_args(annotation) if arg is not type(None)]
             if len(args) == 1:
                 return IoCContainer._unwrap_type(args[0])
@@ -281,7 +294,7 @@ class IoCContainer:
                         for name, dep in cached_sig.kwargs_map.items()
                     }
                     for name, dep in cached_sig.optional_map.items():
-                        if self.is_registered(dep):
+                        if self._is_resolvable_optional(dep):
                             resolved_kwargs[name] = self.resolve(dep, _stack.copy())
                     return target_class(**resolved_kwargs)
                 resolved_args = [self.resolve(dep, _stack.copy()) for dep in cached_sig]
@@ -322,9 +335,8 @@ class IoCContainer:
                 if has_default:
                     if not inspect.isclass(annotation) or annotation in _UNWIRABLE_BUILTINS:
                         continue
-                    if not self.is_registered(annotation):
-                        optional_map[name] = annotation
-                        continue
+                    optional_map[name] = annotation
+                    continue
 
                 dependencies_map[name] = annotation
 
@@ -334,6 +346,9 @@ class IoCContainer:
             resolved_kwargs = {
                 name: self.resolve(dep, _stack.copy()) for name, dep in sig_entry.kwargs_map.items()
             }
+            for name, dep in sig_entry.optional_map.items():
+                if self._is_resolvable_optional(dep):
+                    resolved_kwargs[name] = self.resolve(dep, _stack.copy())
             return target_class(**resolved_kwargs)
 
         finally:

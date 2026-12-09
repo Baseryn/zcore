@@ -350,13 +350,26 @@ class SearchEngine:
             max_depth: The maximum allowable nesting depth.
 
         Raises:
-            ValidationError: If the query filter structure exceeds nesting thresholds.
+            ValidationError: If the query filter structure exceeds nesting thresholds
+                or logical operators omit required targets.
         """
         if current_depth > max_depth:
             raise ValidationError(message="Search query filter structure is too complex.")
 
         for f in filters:
-            if f.op in ("or", "and", "not"):
+            if f.op in ("or", "and"):
+                if not f.items:
+                    raise ValidationError(
+                        message=f"Logical operator '{f.op}' requires a non-empty 'items' list."
+                    )
+                self._validate_filters_recursive(
+                    f.items,
+                    valid_columns,
+                    restricted,
+                    current_depth + 1,
+                    max_depth,
+                )
+            elif f.op == "not":
                 if f.items:
                     self._validate_filters_recursive(
                         f.items,
@@ -369,11 +382,19 @@ class SearchEngine:
                     self._validate_tuple_filter(f, restricted)
                 elif f.field:
                     self._validate_filter_field(f.field, restricted)
+                else:
+                    raise ValidationError(
+                        message="Logical operator 'not' requires 'items', 'field', or 'fields'."
+                    )
             else:
                 if f.fields:
                     self._validate_tuple_filter(f, restricted)
                 elif f.field:
                     self._validate_filter_field(f.field, restricted)
+                else:
+                    raise ValidationError(
+                        message=f"Filter operator '{f.op}' requires 'field' or 'fields'."
+                    )
 
     @staticmethod
     def _escape_like_wildcards(val: Any) -> str:

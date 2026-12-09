@@ -55,6 +55,13 @@ class EventDispatcher:
         self._subscribers: dict[str, list[EventHandler]] = defaultdict(list)
         self.concurrent_dispatch = concurrent_dispatch
 
+    @staticmethod
+    def _is_async_handler(handler: EventHandler) -> bool:
+        """Determine whether a callable handler is a coroutine function or async callable object."""
+        return inspect.iscoroutinefunction(handler) or inspect.iscoroutinefunction(
+            getattr(handler, "__call__", None)
+        )
+
     def subscribe(self, event_name: str, handler: EventHandler) -> None:
         """Register an event handler to listen for a specific event key.
 
@@ -103,10 +110,10 @@ class EventDispatcher:
     ) -> list[Any]:
         """Asynchronously dispatch an event to all registered handlers.
 
-        Executes async handlers sequentially by default to avoid concurrent access
-        collisions on a shared scoped `AsyncSession`, or concurrently via `asyncio.gather`
-        when enabled. Exceptions encountered inside callbacks are caught and logged
-        to safeguard dispatch execution flow.
+        Executes handlers sequentially in registration order by default to avoid concurrent
+        access collisions on a shared scoped `AsyncSession`, or concurrently via
+        `asyncio.gather` when enabled. Exceptions encountered inside callbacks are caught
+        and logged to safeguard dispatch execution flow.
 
         Args:
             event_name: The event identifier to trigger.
@@ -118,19 +125,41 @@ class EventDispatcher:
         Returns:
             A list containing the return values compiled from all invoked event handlers.
         """
-        handlers = self._subscribers.get(event_name, [])
+        handlers = list(self._subscribers.get(event_name, []))
         if not handlers:
             return []
 
-        async_tasks: list[Coroutine[Any, Any, Any]] = []
+        use_concurrent = self.concurrent_dispatch if concurrent is None else concurrent
+
+        if not use_concurrent:
+            sequential_results: list[Any] = []
+            for handler in handlers:
+                try:
+                    res = handler(*args, **kwargs)
+                    if inspect.isawaitable(res):
+                        res = await res
+                    sequential_results.append(res)
+                except Exception as ex:
+                    logger.error(
+                        f"Unhandled exception in event listener {getattr(handler, '__name__', repr(handler))} for event '{event_name}': {ex}",
+                        exc_info=True,
+                    )
+                    sequential_results.append(None)
+            return sequential_results
+
+        async_tasks: list[Any] = []
         sync_results: list[Any] = []
 
         for handler in handlers:
             try:
-                if inspect.iscoroutinefunction(handler):
+                if self._is_async_handler(handler):
                     async_tasks.append(handler(*args, **kwargs))
                 else:
-                    sync_results.append(handler(*args, **kwargs))
+                    res = handler(*args, **kwargs)
+                    if inspect.isawaitable(res):
+                        async_tasks.append(res)
+                    else:
+                        sync_results.append(res)
             except Exception as e:
                 logger.error(
                     f"Error preparing event handler {getattr(handler, '__name__', repr(handler))} for event '{event_name}': {e}"
@@ -138,28 +167,14 @@ class EventDispatcher:
 
         async_results: list[Any] = []
         if async_tasks:
-            use_concurrent = (
-                self.concurrent_dispatch if concurrent is None else concurrent
-            )
-            if use_concurrent:
-                results = await asyncio.gather(*async_tasks, return_exceptions=True)
-                for res in results:
-                    if isinstance(res, Exception):
-                        logger.error(
-                            f"Unhandled exception in async event listener for event '{event_name}': {res}"
-                        )
-                        async_results.append(None)
-                    else:
-                        async_results.append(res)
-            else:
-                for task in async_tasks:
-                    try:
-                        async_results.append(await task)
-                    except Exception as ex:
-                        logger.error(
-                            f"Unhandled exception in async event listener for event '{event_name}': {ex}",
-                            exc_info=True,
-                        )
-                        async_results.append(None)
+            results = await asyncio.gather(*async_tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, Exception):
+                    logger.error(
+                        f"Unhandled exception in async event listener for event '{event_name}': {res}"
+                    )
+                    async_results.append(None)
+                else:
+                    async_results.append(res)
 
         return sync_results + async_results
