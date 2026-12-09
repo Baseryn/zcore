@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, computed_field
 
 from zcore.config import settings
 from zcore.context import ctx
@@ -17,7 +17,7 @@ from zcore.security.dependencies import get_optional_user_stub
 class MockUser:
     def __init__(
         self,
-        user_id: uuid.UUID,
+        user_id: uuid.UUID | int,
         is_active: bool,
         is_superuser: bool,
         scopes: Any,
@@ -197,6 +197,81 @@ async def test_base_auth_malformed_token() -> None:
     with pytest.raises(AuthError) as exc_info:
         await auth_instance(mock_request, token="malformed_jwt")
     assert "Invalid token" in str(exc_info.value)
+
+
+@pytest.mark.anyio
+async def test_base_auth_allows_zero_identity_and_computed_restricted_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ComputedRestrictionUser(BaseModel):
+        id: int
+        is_active: bool = True
+        scopes: list[str] = []
+        action: str = "should_not_override_ctx_action"
+
+        @computed_field
+        def all_restricted_fields(self) -> list[str]:
+            return ["item.secret"]
+
+    class ZeroIdAuth(BaseAuth[ComputedRestrictionUser]):
+        async def fetch_user(self, identity: Any) -> Any:
+            if identity == 0:
+                return ComputedRestrictionUser(id=0, is_active=True, scopes=["item:view"])
+            return None
+
+    token = Security.create_jwt({"user_id": 0, "type": "access"})
+    auth_instance = ZeroIdAuth(user_schema=ComputedRestrictionUser, identity_claim="user_id")
+    mock_cache = AsyncMock()
+    mock_cache.get.return_value = None
+    monkeypatch.setattr(auth_instance, "cache", mock_cache)
+
+    with ctx.scope(action="view"):
+        user_data = await auth_instance(MagicMock(), token=token)
+        assert user_data is not None
+        assert user_data.id == 0
+        assert ctx.user_id == 0
+        assert ctx.get("action") == "view"
+        assert ctx.restricted_fields == frozenset({"item.secret"})
+
+
+@pytest.mark.anyio
+async def test_base_auth_uses_restricted_fields_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DirectRestrictedUser(BaseModel):
+        id: uuid.UUID
+        is_active: bool = True
+        restricted_fields: list[str] = ["item.cost"]
+
+    uid = uuid.uuid4()
+
+    class DirectAuth(BaseAuth[DirectRestrictedUser]):
+        async def fetch_user(self, identity: Any) -> Any:
+            return DirectRestrictedUser(id=uid)
+
+    token = Security.create_jwt({"sub": str(uid), "type": "access"})
+    auth_instance = DirectAuth(user_schema=DirectRestrictedUser)
+    mock_cache = AsyncMock()
+    mock_cache.get.return_value = None
+    monkeypatch.setattr(auth_instance, "cache", mock_cache)
+
+    with ctx.scope():
+        await auth_instance(MagicMock(), token=token)
+        assert ctx.restricted_fields == frozenset({"item.cost"})
+
+
+@pytest.mark.anyio
+async def test_base_auth_propagates_runtime_error_on_insecure_prod_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "DEBUG", False)
+    monkeypatch.setattr(
+        settings, "SECRET_KEY", "zcore-insecure-fallback-secret-key-must-be-changed"
+    )
+    auth_instance = MyAuth(user_schema=SampleUserModel, auto_error=False)
+
+    with pytest.raises(RuntimeError, match="FATAL SECURITY VIOLATION"):
+        await auth_instance(MagicMock(), token="header.payload.signature")
 
 
 def test_ctx_scope_isolation() -> None:

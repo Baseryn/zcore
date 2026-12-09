@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from pydantic import BaseModel
-from sqlalchemy import Column, Integer, Uuid
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import Column, Integer, String, Uuid
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column
 
 from zcore.config import settings
 from zcore.context.context import ZContext, ctx
@@ -20,10 +21,12 @@ from zcore.db.pagination import (
     PageNumberParams,
     PaginatedResult,
 )
+from zcore.db.repository import BaseRepository
 from zcore.db.setup import Base, db_manager
 from zcore.exceptions.base import AppException, EntityNotFound
 from zcore.exceptions.handlers import app_exception_handler, register_exception_handlers
 from zcore.kernel.di import _current_scope_id, container
+from zcore.service.base import BaseService
 from zcore.utils.timezone import get_app_timezone
 from zcore.web.api_router import ZCoreRequest
 from zcore.web.base_router import BaseRouter, RouteKey
@@ -87,6 +90,19 @@ class PrivateFieldModel(Zchema):
     name: str
     cost_price: float = 0.0
     internal_notes: str | None = None
+
+
+class CyclicNodeSchema(Zchema):
+    __model__ = "node"
+    name: str
+    secret: str = "hidden"
+    children: list["CyclicNodeSchema"] = []
+
+
+class ActionNamedFieldSchema(Zchema):
+    __model__ = "item"
+    view: str
+    name: str
 
 
 class SearchCursorItem(Zchema):
@@ -1129,3 +1145,238 @@ async def test_search_endpoint_rejects_conflicting_pagination_params() -> None:
         body = res.json()
         assert body["success"] is False
         assert "Cannot combine 'cursor' with 'page' > 1" in body["message"]
+
+
+@pytest.mark.anyio
+async def test_router_composite_and_partial_pk_crud_endpoints(
+    test_engine: Any, db_session: AsyncSession
+) -> None:
+    table_name = f"comp_orders_{uuid.uuid4().hex[:6]}"
+
+    class CompositeOrderModel(Base):
+        __tablename__ = table_name
+        tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+        id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+        title: Mapped[str] = mapped_column(String(100))
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    class CompOrderCreate(Zchema):
+        __model__ = "comp_order"
+        tenant_id: uuid.UUID
+        id: uuid.UUID
+        title: str
+
+    class CompOrderUpdate(Zchema):
+        __model__ = "comp_order"
+        title: str | None = None
+
+    class CompOrderOut(Zchema):
+        __model__ = "comp_order"
+        tenant_id: uuid.UUID
+        id: uuid.UUID
+        title: str
+        model_config = ConfigDict(from_attributes=True)
+
+    class CompOrderRepo(BaseRepository[CompositeOrderModel]):
+        def __init__(self, db: AsyncSession) -> None:
+            super().__init__(CompositeOrderModel, db)
+
+    class CompOrderService(BaseService[CompositeOrderModel]):
+        def __init__(self, repository: CompOrderRepo) -> None:
+            super().__init__(CompositeOrderModel, repository)
+
+    class CompOrderRouter(BaseRouter[CompOrderCreate, CompOrderUpdate]):
+        model = CompositeOrderModel
+        create_schema = CompOrderCreate
+        update_schema = CompOrderUpdate
+        schema_out = CompOrderOut
+        service = CompOrderService
+        partition_keys: ClassVar[set[str]] = {"tenant_id"}
+        prefix = "/comp-orders"
+
+        def get_route_dependencies(self, route_key: RouteKey, action: str) -> list[Any]:
+            return []
+
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(CompOrderRouter().router)
+    app.add_middleware(ScopedDependencyMiddleware)
+    app.add_middleware(RequestLogMiddleware)
+
+    t1 = uuid.uuid4()
+    t2 = uuid.uuid4()
+    oid = uuid.uuid4()
+
+    try:
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_create = await client.post(
+                "/comp-orders/",
+                json={"tenant_id": str(t1), "id": str(oid), "title": "Order-1"},
+            )
+            assert r_create.status_code == 201
+
+            r_partial = await client.get(f"/comp-orders/{oid}")
+            assert r_partial.status_code == 200
+            assert r_partial.json()["data"]["title"] == "Order-1"
+
+            r_query = await client.get(f"/comp-orders/{oid}?tenant_id={t1}")
+            assert r_query.status_code == 200
+            assert r_query.json()["data"]["tenant_id"] == str(t1)
+
+            r_full = await client.get(f"/comp-orders/{t1}/{oid}")
+            assert r_full.status_code == 200
+
+            await client.post(
+                "/comp-orders/",
+                json={"tenant_id": str(t2), "id": str(oid), "title": "Order-2"},
+            )
+            r_ambiguous = await client.get(f"/comp-orders/{oid}")
+            assert r_ambiguous.status_code == 409
+
+            r_patch = await client.patch(
+                f"/comp-orders/{t2}/{oid}",
+                json={"title": "Order-2-Patched"},
+            )
+            assert r_patch.status_code == 200
+            assert r_patch.json()["data"]["title"] == "Order-2-Patched"
+
+            r_del = await client.delete(f"/comp-orders/{t1}/{oid}")
+            assert r_del.status_code == 200
+
+            r_missing = await client.get(f"/comp-orders/{t1}/{oid}")
+            assert r_missing.status_code == 404
+    finally:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.mark.anyio
+async def test_router_schema_endpoint_expose_restricted_meta_and_resource_scoping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ZContext,
+        "restricted_fields",
+        property(lambda self: frozenset({"dummy.password", "other_resource.secret"})),
+    )
+
+    class MetaExposedRouter(BaseRouter[DummyCreate, DummyUpdate]):
+        model = DummyModel
+        create_schema = DummyCreate
+        update_schema = DummyUpdate
+        schema_out = DummyOut
+        service = MockFullService
+        prefix = "/meta-exposed"
+        expose_restricted_meta = True
+
+        def get_route_dependencies(self, route_key: RouteKey, action: str) -> list[Any]:
+            return []
+
+    class MetaHiddenRouter(BaseRouter[DummyCreate, DummyUpdate]):
+        model = DummyModel
+        create_schema = DummyCreate
+        update_schema = DummyUpdate
+        schema_out = DummyOut
+        service = MockFullService
+        prefix = "/meta-hidden"
+        expose_restricted_meta = False
+
+        def get_route_dependencies(self, route_key: RouteKey, action: str) -> list[Any]:
+            return []
+
+    app = FastAPI()
+    app.include_router(MetaExposedRouter().router)
+    app.include_router(MetaHiddenRouter().router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r1 = await client.get("/meta-exposed/_schema?action=view")
+        assert r1.status_code == 200
+        assert r1.json()["meta"]["restricted_fields"] == ["dummy.password"]
+
+        r2 = await client.get("/meta-hidden/_schema?action=view")
+        assert r2.status_code == 200
+        assert "restricted_fields" not in r2.json()["meta"]
+
+
+@pytest.mark.anyio
+async def test_router_lookup_use_projection_disabled_and_counts() -> None:
+    captured_calls: list[dict[str, Any]] = []
+
+    class SpySearchService:
+        async def search(
+            self,
+            search_in: Any,
+            pagination: Any = None,
+            fields: Any = None,
+            options: Any = None,
+        ) -> Any:
+            captured_calls.append(
+                {
+                    "include_count": getattr(pagination, "include_count", None),
+                    "fields": fields,
+                    "options": options,
+                }
+            )
+            return []
+
+    app = FastAPI()
+    container.register_singleton(SpySearchService, SpySearchService())
+
+    class CustomFlagsRouter(BaseRouter[DummyCreate, DummyUpdate]):
+        model = DummyModel
+        create_schema = DummyCreate
+        update_schema = DummyUpdate
+        schema_out = DummyOut
+        lookup_schema = DummyLookup
+        lookup_use_projection = False
+        search_include_count = False
+        lookup_include_count = True
+        service = SpySearchService
+        prefix = "/flags"
+
+        def get_route_dependencies(self, route_key: RouteKey, action: str) -> list[Any]:
+            return []
+
+    app.include_router(CustomFlagsRouter().router)
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_search = await client.post("/flags/search", json={})
+        assert r_search.status_code == 200
+        r_lookup = await client.post("/flags/lookup", json={})
+        assert r_lookup.status_code == 200
+
+    assert captured_calls[0]["include_count"] is False
+    assert captured_calls[1]["include_count"] is True
+    assert captured_calls[1]["fields"] is None
+    assert captured_calls[1]["options"] is None
+
+
+def test_zchema_case_insensitive_defs_ref_cycle_and_non_mutation() -> None:
+    with ctx.scope(restricted_fields={"node.SECRET"}):
+        schema = CyclicNodeSchema.model_json_schema()
+        assert schema["$ref"] == "#/$defs/CyclicNodeSchema"
+        node_def = schema["$defs"]["CyclicNodeSchema"]
+        assert "secret" not in node_def["properties"]
+        assert "name" in node_def["properties"]
+
+    with ctx.scope(restricted_fields={"dummy.profile.phone"}):
+        nested_schema = DummyOutWithNested.model_json_schema()
+        profile_props = nested_schema["properties"]["profile"]["properties"]
+        assert "phone" not in profile_props
+        assert "city" in profile_props
+
+    with ctx.scope(action="view", restricted_fields={"item.view"}):
+        item_schema = ActionNamedFieldSchema.model_json_schema()
+        assert "view" not in item_schema["properties"]
+        assert "name" in item_schema["properties"]
+
+    original_nested = {"phone": "123", "city": "Tehran"}
+    payload = {"id": "1", "name": "A", "profile": original_nested}
+    with ctx.scope(restricted_fields={"dummy.profile.phone"}):
+        pruned = DummyOutWithNested.filter_restricted_inputs(dict(payload))
+        assert "phone" not in pruned["profile"]
+        assert original_nested == {"phone": "123", "city": "Tehran"}

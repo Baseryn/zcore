@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
@@ -11,15 +12,22 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from zcore import Base, container, ctx, db_manager, get_db, settings
 from zcore.context.context import _request_context_store
+from zcore.kernel.events import EventDispatcher
 from zcore.security import UserProtocol, get_current_user_stub, get_optional_user_stub
 from zcore.testing import (
     BaseZTest,
     ContainerSandbox,
     DatabaseRollback,
+    EventDispatcherSandbox,
     ZTest,
     ZTestClient,
     ZTestFixture,
 )
+from zcore.testing import (
+    TestDatabaseSandbox as DbSandbox,
+)
+from zcore.testing.fixtures import assert_safe_test_db_url
+from zcore.web import RequestLogMiddleware, ScopedDependencyMiddleware
 
 
 class DummyTask(Base):
@@ -181,6 +189,86 @@ async def test_extra_context_variables():
 
 
 @pytest.mark.asyncio
+async def test_extra_context_survives_request_log_middleware_for_auth_and_guest():
+    middleware_app = FastAPI()
+    middleware_app.add_middleware(ScopedDependencyMiddleware)
+    middleware_app.add_middleware(RequestLogMiddleware)
+
+    @middleware_app.get("/auth-ctx")
+    async def read_auth_ctx(user: UserProtocol = Depends(get_current_user_stub)):
+        return {
+            "user_id": str(user.id),
+            "tenant_id": ctx.get("tenant_id"),
+            "restricted": sorted(ctx.restricted_fields),
+        }
+
+    @middleware_app.get("/guest-ctx")
+    async def read_guest_ctx():
+        return {
+            "tenant_id": ctx.get("tenant_id"),
+            "restricted": sorted(ctx.restricted_fields),
+        }
+
+    uid = uuid.uuid4()
+    async with ZTestClient(
+        middleware_app,
+        user_id=uid,
+        use_db=False,
+        extra_context={"tenant_id": "tenant-alpha", "restricted_fields": ["dummy.secret"]},
+    ) as client:
+        auth_res = await client.get("/auth-ctx")
+        assert auth_res.status_code == 200
+        assert auth_res.json() == {
+            "user_id": str(uid),
+            "tenant_id": "tenant-alpha",
+            "restricted": ["dummy.secret"],
+        }
+
+        guest_res = await client.get("/guest-ctx")
+        assert guest_res.status_code == 200
+        assert guest_res.json() == {
+            "tenant_id": "tenant-alpha",
+            "restricted": ["dummy.secret"],
+        }
+
+    async with ZTestClient(
+        middleware_app,
+        user_id=None,
+        use_db=False,
+        extra_context={"tenant_id": "anon-tenant", "restricted_fields": ["dummy.private"]},
+    ) as guest_client:
+        res = await guest_client.get("/guest-ctx")
+        assert res.status_code == 200
+        assert res.json() == {
+            "tenant_id": "anon-tenant",
+            "restricted": ["dummy.private"],
+        }
+
+    assert ctx.get("tenant_id") is None
+    assert ctx.restricted_fields == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_extra_user_attrs_all_restricted_fields_maps_to_context():
+    middleware_app = FastAPI()
+    middleware_app.add_middleware(RequestLogMiddleware)
+
+    @middleware_app.get("/ctx-restricted")
+    async def read_ctx(user: UserProtocol = Depends(get_current_user_stub)):
+        return {"restricted": sorted(ctx.restricted_fields)}
+
+    async with ZTestClient(
+        middleware_app,
+        user_id=uuid.uuid4(),
+        use_db=False,
+        extra_user_attrs={"all_restricted_fields": ["orders.cost", "orders.margin"]},
+    ) as client:
+        res = await client.get("/ctx-restricted")
+        assert res.status_code == 200
+        assert res.json() == {"restricted": ["orders.cost", "orders.margin"]}
+
+
+@pytest.mark.asyncio
 class TestClassBasedExecution(BaseZTest):
     app = dummy_app
     user_id = uuid.uuid4()
@@ -244,6 +332,48 @@ async def test_container_sandbox_deep_restore():
 
     await sandbox.tearDown()
     assert container.resolve(PreExistingService) == "original_singleton_value"
+
+
+@pytest.mark.asyncio
+async def test_test_database_sandbox_protects_primary_url_and_blocks_close(tmp_path: Path):
+    with pytest.raises(RuntimeError, match="active DATABASE_URL"):
+        assert_safe_test_db_url(settings.DATABASE_URL, allow_non_test_db=False)
+
+    assert_safe_test_db_url(settings.DATABASE_URL, allow_non_test_db=True)
+
+    original_engine = db_manager._engine
+    original_close = db_manager.close
+    sandbox_url = f"sqlite+aiosqlite:///{(tmp_path / 'sandbox_test.db').as_posix()}"
+    sandbox = DbSandbox(db_url=sandbox_url)
+
+    await sandbox.setUp()
+    try:
+        assert db_manager._engine is not original_engine
+        await db_manager.close()
+        assert db_manager._engine is not None
+    finally:
+        await sandbox.tearDown()
+
+    assert db_manager._engine is original_engine
+    assert db_manager.close is original_close
+
+
+@pytest.mark.asyncio
+async def test_event_dispatcher_sandbox_isolates_subscribers():
+    dispatcher = EventDispatcher()
+    dispatcher.subscribe("baseline.evt", lambda: "baseline")
+
+    sandbox = EventDispatcherSandbox(dispatcher=dispatcher)
+    await sandbox.setUp()
+
+    dispatcher.subscribe("temp.evt", lambda: "temp")
+    dispatcher.subscribe("baseline.evt", lambda: "extra")
+    assert len(dispatcher._subscribers["baseline.evt"]) == 2
+    assert "temp.evt" in dispatcher._subscribers
+
+    await sandbox.tearDown()
+    assert len(dispatcher._subscribers["baseline.evt"]) == 1
+    assert dispatcher._subscribers["temp.evt"] == []
 
 
 @pytest.mark.asyncio
