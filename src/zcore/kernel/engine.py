@@ -116,9 +116,9 @@ class Kernel:
 
         try:
             for plugin in self._sorted_plugins:
+                await plugin.before_startup()
                 started_plugins.append(plugin)
                 started_set.add(plugin.name)
-                await plugin.before_startup()
 
             for plugin in self._sorted_plugins:
                 if plugin.name not in started_set:

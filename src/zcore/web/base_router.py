@@ -26,7 +26,7 @@ from sqlalchemy.orm import joinedload, selectinload
 from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.search import SearchRequest
-from zcore.db.utils import get_orm_attr_key, get_valid_column_keys
+from zcore.db.utils import get_orm_attr_key, get_valid_column_keys, register_model_aliases
 from zcore.exceptions.base import EntityNotFound, ValidationError
 from zcore.kernel.di import Injector
 from zcore.security.dependencies import get_optional_user_stub
@@ -124,6 +124,19 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             prefix=self.prefix, tags=self.tags or [], route_class=self.route_class
         )
         self.exclude = self.exclude or set()
+        if getattr(self, "model", None) is not None:
+            schema_aliases: list[str] = []
+            for schema_cls in (
+                self.create_schema,
+                self.update_schema,
+                self.schema_out,
+                self.lookup_schema,
+            ):
+                model_alias = getattr(schema_cls, "__model__", None)
+                if isinstance(model_alias, str) and model_alias.strip():
+                    schema_aliases.append(model_alias)
+            if schema_aliases:
+                register_model_aliases(self.model, schema_aliases)
         self._validate_schema_configurations()
         self._register_routes()
         self._bind_router_sorting_hooks()

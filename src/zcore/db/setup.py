@@ -152,8 +152,8 @@ class DatabaseManager:
                 "show transaction",
                 "show standard_conforming_strings",
                 "select current_schema",
-                "select pg_",
             )
+            system_prefixes = ("select pg_",)
             system_namespaces = (
                 "pg_catalog.",
                 "information_schema.",
@@ -161,10 +161,15 @@ class DatabaseManager:
                 "sqlite_temp_master",
             )
 
-            if any(
-                lowered_sql == prefix or lowered_sql.startswith((prefix + " ", prefix + ";", prefix + "("))
-                for prefix in control_prefixes
-            ) or any(ns in lowered_sql for ns in system_namespaces):
+            if (
+                any(
+                    lowered_sql == prefix
+                    or lowered_sql.startswith((prefix + " ", prefix + ";", prefix + "("))
+                    for prefix in control_prefixes
+                )
+                or any(lowered_sql.startswith(sp) for sp in system_prefixes)
+                or any(ns in lowered_sql for ns in system_namespaces)
+            ):
                 return
 
             db_logger.info(
