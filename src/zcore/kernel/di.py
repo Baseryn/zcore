@@ -237,8 +237,15 @@ class IoCContainer:
             The constructed object instance of type `T`.
 
         Raises:
+            DIException: If an unresolved string forward reference is encountered.
             CircularDependencyError: If target_class is already present in the active resolution stack.
         """
+        if isinstance(target_class, str):
+            raise DIException(
+                f"Cannot auto-wire unresolved forward reference '{target_class}'. "
+                "Ensure the dependency type is imported at runtime."
+            )
+
         if not inspect.isclass(target_class):
             return target_class
 
