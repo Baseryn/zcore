@@ -712,7 +712,8 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             target: Model instance, primary key identifier, composite tuple, or composite mapping.
 
         Returns:
-            The restored database model instance, or None if the record was not found or unsupported.
+            The restored database model instance, or None if not found, not soft-deleted,
+            or soft-delete is unsupported.
         """
         if not self._supports_soft_delete():
             return None
@@ -723,6 +724,9 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             record = await self.get_by_pk(target, include_deleted=True)
             if not record:
                 return None
+
+        if not record.is_deleted:
+            return None
 
         record.restore()
         await self.db.flush()

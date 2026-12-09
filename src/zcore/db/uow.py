@@ -79,7 +79,7 @@ class UnitOfWork:
             await self.session.commit()
         except Exception as e:
             logger.error(f"Transaction commit failed in UnitOfWork: {e}")
-            await self.session.rollback()
+            await self.rollback()
             raise
 
         while self._pending_events:

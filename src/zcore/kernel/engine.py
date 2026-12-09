@@ -112,19 +112,14 @@ class Kernel:
             self._sorted_plugins = self._resolve_dependencies()
 
         started_plugins: list[Plugin] = []
-        started_set: set[str] = set()
 
         try:
             for plugin in self._sorted_plugins:
                 await plugin.before_startup()
-                started_plugins.append(plugin)
-                started_set.add(plugin.name)
 
             for plugin in self._sorted_plugins:
-                if plugin.name not in started_set:
-                    started_plugins.append(plugin)
-                    started_set.add(plugin.name)
                 await plugin.on_startup()
+                started_plugins.append(plugin)
 
             for plugin in self._sorted_plugins:
                 await plugin.after_startup()

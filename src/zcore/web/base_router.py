@@ -26,8 +26,13 @@ from sqlalchemy.orm import joinedload, selectinload
 from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.search import SearchRequest
-from zcore.db.utils import get_orm_attr_key, get_valid_column_keys, register_model_aliases
-from zcore.exceptions.base import EntityNotFound, ValidationError
+from zcore.db.utils import (
+    coerce_column_value,
+    get_orm_attr_key,
+    get_valid_column_keys,
+    register_model_aliases,
+)
+from zcore.exceptions.base import DuplicateEntity, EntityNotFound, ValidationError
 from zcore.kernel.di import Injector
 from zcore.security.dependencies import get_optional_user_stub
 from zcore.security.permissions import HasScopes
@@ -111,8 +116,9 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
     def __init__(self) -> None:
         """Initialize the BaseRouter.
 
-        Performs fail-fast configuration checks, registers configured CRUD endpoints,
-        and binds auto-sorting hooks for subsequent custom routes.
+        Performs fail-fast configuration checks, registers schema domain aliases on the bound
+        model, registers configured CRUD endpoints, and binds auto-sorting hooks for subsequent
+        custom routes.
 
         Raises:
             ValueError: If the required service parameter is not configured.
@@ -120,10 +126,6 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         if not self.service:
             raise ValueError(f"Service class must be defined in '{self.__class__.__name__}'.")
 
-        self.router = APIRouter(
-            prefix=self.prefix, tags=self.tags or [], route_class=self.route_class
-        )
-        self.exclude = self.exclude or set()
         if getattr(self, "model", None) is not None:
             schema_aliases: list[str] = []
             for schema_cls in (
@@ -137,6 +139,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                     schema_aliases.append(model_alias)
             if schema_aliases:
                 register_model_aliases(self.model, schema_aliases)
+
+        self.router = APIRouter(
+            prefix=self.prefix, tags=self.tags or [], route_class=self.route_class
+        )
+        self.exclude = self.exclude or set()
         self._validate_schema_configurations()
         self._register_routes()
         self._bind_router_sorting_hooks()
@@ -1119,28 +1126,52 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         service: BaseService,
         *,
         include_deleted: bool = False,
+        apply_post_get: bool = False,
     ) -> Any:
-        """Resolve a single record via partial primary key filters when partition keys are omitted.
+        """Resolve a unique record via partial primary key filters when partition keys are omitted.
+
+        Fetches up to two matching rows to detect ambiguity and prevent arbitrary updates or
+        deletions when multiple records share the partial primary key.
 
         Args:
-            pk_filters: Mapping of provided primary key columns to coerced values.
+            pk_filters: Mapping of provided primary key columns to raw or coerced values.
             service: Active business service instance.
             include_deleted: If True, bypasses soft-delete scoping during lookup.
+            apply_post_get: If True and `include_deleted` is False, invokes `service.post_get`
+                on the resolved record. Defaults to False.
 
         Returns:
-            The resolved database model instance.
+            The uniquely resolved database model instance.
 
         Raises:
             EntityNotFound: If no matching record exists.
+            DuplicateEntity: If multiple records match the partial primary key.
+            ValidationError: If any filter value fails column type coercion.
         """
-        if not include_deleted:
-            return await service.get(**pk_filters)
-
-        query = select(self.model).filter_by(**pk_filters)
+        coerced_filters = {
+            k: coerce_column_value(getattr(self.model, k), v)
+            if hasattr(self.model, k)
+            else v
+            for k, v in pk_filters.items()
+        }
+        base_query = (
+            select(self.model) if include_deleted else service.repository._get_base_query()
+        )
+        query = base_query.filter_by(**coerced_filters).limit(2)
         result = await service.repository.db.execute(query)
-        record = result.unique().scalars().first()
-        if not record:
+        records = list(result.unique().scalars().all())
+        if not records:
             raise EntityNotFound(message=f"{self.model.__name__} not found.")
+        if len(records) > 1:
+            raise DuplicateEntity(
+                message=(
+                    f"Multiple {self.model.__name__} records match partial primary key {pk_filters}. "
+                    "Provide the complete composite primary key."
+                )
+            )
+        record = records[0]
+        if apply_post_get and not include_deleted:
+            return await service.post_get(record)
         return record
 
     async def create_endpoint(self, data_in: Any, service: BaseService) -> ResponseWrapper:
@@ -1169,7 +1200,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         if self._is_full_pk(id):
             data = await service.get_by_pk(id)
         else:
-            data = await self._resolve_partial_pk_record(id, service)
+            data = await self._resolve_partial_pk_record(id, service, apply_post_get=True)
         return ResponseWrapper(data=data)
 
     async def get_all_endpoint(

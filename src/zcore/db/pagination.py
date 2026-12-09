@@ -422,8 +422,8 @@ class CursorPagination(BasePagination[T]):
         Preserves existing multi-column query ordering when no conflicting cursor field is
         requested, validates user-supplied cursor fields against `ctx.restricted_fields`,
         redacts internally sorted restricted column values from client cursors (resolving them
-        server-side by PK), handles nullable columns deterministically, and appends primary
-        key columns as tie-breakers.
+        server-side by PK under `scope_query`), handles nullable columns deterministically, and
+        appends primary key columns as tie-breakers.
 
         Args:
             session: The active asynchronous database session.
@@ -570,9 +570,11 @@ class CursorPagination(BasePagination[T]):
                 pk_cond = and_(
                     *[getattr(model, pk_k) == coerced_pk_map[pk_k] for pk_k in pk_keys]
                 )
-                lookup_res = await session.execute(
-                    select(*missing_restricted_cols).where(pk_cond).limit(1)
-                )
+                lookup_query = select(*missing_restricted_cols).where(pk_cond)
+                scoper = getattr(model, "scope_query", None)
+                if scoper:
+                    lookup_query = scoper(lookup_query)
+                lookup_res = await session.execute(lookup_query.limit(1))
                 boundary_row = lookup_res.first()
                 if boundary_row is not None:
                     for col_attr, val in zip(missing_restricted_cols, boundary_row, strict=True):
