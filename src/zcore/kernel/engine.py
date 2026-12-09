@@ -9,11 +9,14 @@ import graphlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI
 
 from zcore.kernel.di import container
 from zcore.kernel.events import EventDispatcher
 from zcore.kernel.plugins import Plugin
+
+logger = structlog.get_logger()
 
 
 class Kernel:
@@ -80,25 +83,24 @@ class Kernel:
     def setup(self, app: FastAPI) -> None:
         """Initialize plugin structures and register core singletons in the DI container.
 
-        Constructs resolved plugin lists, invokes registration setup hooks, and publishes
-        the primary EventDispatcher singleton into the shared container.
+        Publishes the primary EventDispatcher singleton into the shared container, constructs
+        resolved plugin lists, and invokes registration setup hooks.
 
         Args:
             app: The root FastAPI application instance.
         """
+        container.register_singleton(EventDispatcher, self.dispatcher)
         self._sorted_plugins = self._resolve_dependencies()
         for plugin in self._sorted_plugins:
             plugin.setup(app)
-
-        container.register_singleton(EventDispatcher, self.dispatcher)
 
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncGenerator[None, None]:
         """Asynchronous context manager governing the active application lifespan.
 
         Sequentially invokes startup lifecycle phases on sorted plugin units
-        and guarantees clean, reversed tear-down triggers upon termination,
-        including automatic database and cache connection disposal.
+        and guarantees clean, fault-isolated reversed tear-down triggers upon
+        termination or startup failure, including automatic database and cache disposal.
 
         Args:
             app: The active running FastAPI instance.
@@ -109,23 +111,45 @@ class Kernel:
         if not self._sorted_plugins:
             self._sorted_plugins = self._resolve_dependencies()
 
-        for plugin in self._sorted_plugins:
-            await plugin.before_startup()
-
-        for plugin in self._sorted_plugins:
-            await plugin.on_startup()
-
-        for plugin in self._sorted_plugins:
-            await plugin.after_startup()
+        started_plugins: list[Plugin] = []
+        started_set: set[str] = set()
 
         try:
+            for plugin in self._sorted_plugins:
+                started_plugins.append(plugin)
+                started_set.add(plugin.name)
+                await plugin.before_startup()
+
+            for plugin in self._sorted_plugins:
+                if plugin.name not in started_set:
+                    started_plugins.append(plugin)
+                    started_set.add(plugin.name)
+                await plugin.on_startup()
+
+            for plugin in self._sorted_plugins:
+                await plugin.after_startup()
+
             yield
         finally:
-            for plugin in reversed(self._sorted_plugins):
-                await plugin.on_shutdown()
+            for plugin in reversed(started_plugins):
+                try:
+                    await plugin.on_shutdown()
+                except Exception as exc:
+                    logger.exception(
+                        "Plugin shutdown failed",
+                        plugin=getattr(plugin, "name", repr(plugin)),
+                        error=str(exc),
+                    )
 
             from zcore.cache.base import close_cache
             from zcore.db.setup import db_manager
 
-            await close_cache()
-            await db_manager.close()
+            try:
+                await close_cache()
+            except Exception as exc:
+                logger.exception("Cache shutdown failed", error=str(exc))
+
+            try:
+                await db_manager.close()
+            except Exception as exc:
+                logger.exception("Database shutdown failed", error=str(exc))

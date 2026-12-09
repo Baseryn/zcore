@@ -2,8 +2,8 @@
 
 This module provides validation controls to protect server integrity during file uploads.
 It includes file extension checks, file size limit enforcement to defend against Denial
-of Service (DoS) attacks, and MIME-type verification using magic bytes and payload inspection
-to detect masqueraded executable scripts and stored XSS vectors.
+of Service (DoS) attacks, and full-stream MIME-type verification using magic bytes and
+chunked payload inspection to detect masqueraded executable scripts and stored XSS vectors.
 """
 
 import mimetypes
@@ -22,8 +22,9 @@ SIGNATURES: dict[bytes, str] = {
     b"GIF87a": "image/gif",
     b"GIF89a": "image/gif",
     b"%PDF": "application/pdf",
-    b"RIFF": "image/webp",
 }
+
+SIGNATURE_VERIFIED_MIMES: frozenset[str] = frozenset(SIGNATURES.values()) | {"image/webp"}
 
 BLOCKED_HEADER_PREFIXES: tuple[bytes, ...] = (
     b"MZ",
@@ -47,6 +48,9 @@ MALICIOUS_CONTENT_PATTERNS: tuple[re.Pattern[bytes], ...] = (
     re.compile(rb"onclick\s*=", re.IGNORECASE),
     re.compile(rb"xlink:href\s*=\s*[\"']javascript:", re.IGNORECASE),
 )
+
+_SCAN_CHUNK_SIZE = 65536
+_SCAN_OVERLAP_SIZE = 512
 
 
 class BaseStorageValidator:
@@ -153,10 +157,11 @@ class MaxFileSizeValidator(BaseStorageValidator):
 
 
 class SafeMimeTypeValidator(BaseStorageValidator):
-    """MIME-type validator utilizing Magic Byte verification and active payload inspection.
+    """MIME-type validator utilizing Magic Byte verification and full-stream payload inspection.
 
-    Reads the initial byte buffers of the file payload to verify that content matches declared formats
-    and scans against active script injections, executable headers, and stored XSS vectors.
+    Verifies file headers against known binary magic signatures without trusting spoofed
+    extensions for signature-backed formats, and scans the entire file stream in overlapped
+    chunks for executable headers, active script injections, and stored XSS vectors.
 
     Attributes:
         allowed_mimes: Set containing approved MIME keys.
@@ -175,47 +180,84 @@ class SafeMimeTypeValidator(BaseStorageValidator):
             message or "Uploaded file content is corrupted or its MIME-type is not allowed."
         )
 
+    @staticmethod
+    def _detect_magic_mime(header_bytes: bytes) -> str | None:
+        """Detect MIME type strictly from leading magic byte signatures."""
+        if header_bytes.startswith(b"RIFF") and len(header_bytes) >= 12 and header_bytes[8:12] == b"WEBP":
+            return "image/webp"
+
+        for signature, mime in SIGNATURES.items():
+            if header_bytes.startswith(signature):
+                return mime
+
+        return None
+
     def __call__(self, file: UploadFile) -> None:
-        """Analyze file headers and byte payloads for security compliance.
+        """Analyze file headers and full byte stream for security compliance.
 
         Args:
             file: The uploaded file payload to inspect.
 
         Raises:
-            ValidationError: If the file content violates security policies or contains
-                unauthorized file signatures.
+            ValidationError: If the file content violates security policies, contains
+                unauthorized signatures, or mismatches declared allowed MIME types.
         """
+        header_bytes = b""
+        has_null_bytes = False
+
         try:
-            sample_bytes = file.file.read(8192)
             file.file.seek(0)
+            tail = b""
+            is_first_chunk = True
+
+            while True:
+                chunk = file.file.read(_SCAN_CHUNK_SIZE)
+                if not chunk:
+                    break
+
+                if is_first_chunk:
+                    header_bytes = chunk[:64]
+                    is_first_chunk = False
+                    if any(header_bytes.startswith(prefix) for prefix in BLOCKED_HEADER_PREFIXES):
+                        logger.critical(
+                            f"Blocked dangerous executable binary header in uploaded file: '{file.filename}'"
+                        )
+                        raise ValidationError(
+                            message="Security policy violation: Executable binaries are strictly forbidden."
+                        )
+
+                if b"\x00" in chunk:
+                    has_null_bytes = True
+
+                scan_buffer = tail + chunk
+                if any(pattern.search(scan_buffer) for pattern in MALICIOUS_CONTENT_PATTERNS):
+                    logger.critical(
+                        f"Blocked active script or XSS injection pattern in uploaded file: '{file.filename}'"
+                    )
+                    raise ValidationError(
+                        message="Security policy violation: Active scripts and embedded injections are strictly blocked."
+                    )
+
+                tail = scan_buffer[-_SCAN_OVERLAP_SIZE:] if len(scan_buffer) > _SCAN_OVERLAP_SIZE else scan_buffer
+        except ValidationError:
+            raise
         except Exception as e:
-            logger.error(f"Failed to read file header bytes for verification: {e}")
+            logger.error(f"Failed to read file bytes for security verification: {e}")
             raise ValidationError(message="Failed to validate file signatures.")
+        finally:
+            try:
+                file.file.seek(0)
+            except Exception:
+                pass
 
-        if any(sample_bytes.startswith(prefix) for prefix in BLOCKED_HEADER_PREFIXES):
-            logger.critical(
-                f"Blocked dangerous executable binary header in uploaded file: '{file.filename}'"
-            )
-            raise ValidationError(
-                message="Security policy violation: Executable binaries are strictly forbidden."
-            )
-
-        if any(pattern.search(sample_bytes) for pattern in MALICIOUS_CONTENT_PATTERNS):
-            logger.critical(
-                f"Blocked active script or XSS injection pattern in uploaded file: '{file.filename}'"
-            )
-            raise ValidationError(
-                message="Security policy violation: Active scripts and embedded injections are strictly blocked."
-            )
-
-        detected_mime = None
-        for signature, mime in SIGNATURES.items():
-            if sample_bytes.startswith(signature):
-                detected_mime = mime
-                break
+        detected_mime = self._detect_magic_mime(header_bytes)
 
         if not detected_mime and file.filename:
-            detected_mime, _ = mimetypes.guess_type(file.filename)
+            guessed_mime, _ = mimetypes.guess_type(file.filename)
+            if guessed_mime and guessed_mime not in SIGNATURE_VERIFIED_MIMES:
+                if guessed_mime.startswith("text/") and has_null_bytes:
+                    guessed_mime = None
+                detected_mime = guessed_mime
 
         if not detected_mime or detected_mime not in self.allowed_mimes:
             logger.warning(
