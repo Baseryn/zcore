@@ -26,6 +26,7 @@ from sqlalchemy.orm import joinedload, selectinload
 from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.search import SearchRequest
+from zcore.db.utils import get_orm_attr_key, get_valid_column_keys
 from zcore.exceptions.base import EntityNotFound, ValidationError
 from zcore.kernel.di import Injector
 from zcore.security.dependencies import get_optional_user_stub
@@ -186,9 +187,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                         resolved_type: type[Any] | None = None
                         if isinstance(explicit_pk_type, tuple) and idx < len(explicit_pk_type):
                             resolved_type = explicit_pk_type[idx]
-                        elif explicit_pk_type is not None and not isinstance(
-                            explicit_pk_type, tuple
-                        ) and len(mapper.primary_key) == 1:
+                        elif (
+                            explicit_pk_type is not None
+                            and not isinstance(explicit_pk_type, tuple)
+                            and len(mapper.primary_key) == 1
+                        ):
                             resolved_type = explicit_pk_type
 
                         if resolved_type is None:
@@ -197,7 +200,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                             except (NotImplementedError, AttributeError):
                                 resolved_type = None
 
-                        specs.append((pk_col.key, resolved_type or str))
+                        specs.append((get_orm_attr_key(mapper, pk_col), resolved_type or str))
                     return specs
             except Exception:
                 pass
@@ -229,12 +232,15 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             if isinstance(partition_by, str):
                 match = re.search(r"\(([^)]+)\)", partition_by)
                 if match:
-                    col_name_to_key = {col.name: col.key for col in mapper.columns}
+                    col_name_to_key = {
+                        col.name: get_orm_attr_key(mapper, col) for col in mapper.columns
+                    }
+                    valid_keys = get_valid_column_keys(mapper)
                     for raw_col in match.group(1).split(","):
                         cleaned = raw_col.strip().strip('"').strip("'")
                         if cleaned in col_name_to_key:
                             keys.add(col_name_to_key[cleaned])
-                        elif any(col.key == cleaned for col in mapper.columns):
+                        elif cleaned in valid_keys:
                             keys.add(cleaned)
         except Exception:
             pass
@@ -520,7 +526,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         if getattr(self, "model", None) is not None:
             try:
                 mapper = inspect(self.model)
-                allowed.update(col.key for col in mapper.primary_key)
+                allowed.update(get_orm_attr_key(mapper, col) for col in mapper.primary_key)
             except Exception:
                 pass
             allowed.update(self._get_partition_keys())
@@ -549,16 +555,17 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         except Exception:
             return None, None
 
-        column_keys = {col.key for col in mapper.columns}
+        column_keys = get_valid_column_keys(mapper)
         relationship_map = {rel.key: rel for rel in mapper.relationships}
 
         load_columns: list[Any] = []
         seen_column_keys: set[str] = set()
         for pk_col in mapper.primary_key:
-            pk_attr = getattr(self.model, pk_col.key, None)
-            if pk_attr is not None and pk_col.key not in seen_column_keys:
+            pk_key = get_orm_attr_key(mapper, pk_col)
+            pk_attr = getattr(self.model, pk_key, None)
+            if pk_attr is not None and pk_key not in seen_column_keys:
                 load_columns.append(pk_attr)
-                seen_column_keys.add(pk_col.key)
+                seen_column_keys.add(pk_key)
 
         loader_options: list[Any] = []
 
@@ -594,9 +601,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         """
 
         def _is_allowed(path: str) -> bool:
-            if path in allowed_fields:
-                return True
-            return False
+            return path in allowed_fields
 
         def _check_filters(items: list[Any] | None) -> None:
             for f in items or []:
@@ -1120,7 +1125,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
 
         query = select(self.model).filter_by(**pk_filters)
         result = await service.repository.db.execute(query)
-        record = result.scalars().first()
+        record = result.unique().scalars().first()
         if not record:
             raise EntityNotFound(message=f"{self.model.__name__} not found.")
         return record
@@ -1166,9 +1171,21 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         Returns:
             The list of resolved model records wrapped in a ResponseWrapper.
         """
-        result = await service.get_list(pagination=pagination)
         from zcore.db.pagination import PaginatedResult
 
+        if pagination is not None:
+            default_size = self.default_page_size or getattr(
+                settings, "PAGINATION_DEFAULT_SIZE", 20
+            )
+            max_size = self.max_page_size or getattr(settings, "PAGINATION_MAX_SIZE", 100)
+            raw_size = getattr(pagination, "size", None)
+            effective_size = min(
+                max(raw_size if raw_size is not None else default_size, 1), max_size
+            )
+            pagination.size = effective_size
+            pagination._max_size = max_size
+
+        result = await service.get_list(pagination=pagination)
         if isinstance(result, PaginatedResult):
             return ResponseWrapper(data=result.data, meta=result.meta)
         return ResponseWrapper(data=result)
@@ -1189,7 +1206,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
 
         default_size = self.default_page_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
         max_size = self.max_page_size or getattr(settings, "PAGINATION_MAX_SIZE", 100)
-        effective_size = min(search_in.size or default_size, max_size)
+        raw_size = search_in.size if search_in.size is not None else default_size
+        effective_size = min(max(raw_size, 1), max_size)
 
         if self.pagination_class and self.pagination_class.params_class == CursorParams:
             sort_field = search_in.sort[0].field if search_in.sort else None
@@ -1202,6 +1220,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             )
         else:
             pagination = PageNumberParams(page=search_in.page, size=effective_size)
+
+        pagination._max_size = max_size
 
         result = await service.search(search_in, pagination)
         if isinstance(result, PaginatedResult):
@@ -1232,7 +1252,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         )
         default_limit = self.default_page_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
 
-        effective_size = min(search_in.size or default_limit, max_limit)
+        raw_size = search_in.size if search_in.size is not None else default_limit
+        effective_size = min(max(raw_size, 1), max_limit)
         search_in.size = effective_size
 
         load_fields, loader_options = self._resolve_lookup_projections()
@@ -1243,12 +1264,14 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         if self.pagination_class and self.pagination_class.params_class == CursorParams:
             pagination: Any = CursorParams(
                 cursor=search_in.cursor,
-                size=search_in.size,
+                size=effective_size,
                 cursor_field=sort_field,
                 order=sort_order,
             )
         else:
-            pagination = PageNumberParams(page=search_in.page, size=search_in.size)
+            pagination = PageNumberParams(page=search_in.page, size=effective_size)
+
+        pagination._max_size = max_limit
 
         result = await service.search(
             search_in,

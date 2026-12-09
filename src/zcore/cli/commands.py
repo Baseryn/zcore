@@ -1,12 +1,17 @@
 import contextlib
 import importlib
+import inspect as py_inspect
+import json
 import os
 import secrets
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
+from typing import Annotated, Any, Union, get_args, get_origin
 
+from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 from rich.panel import Panel
 from rich.tree import Tree
@@ -302,6 +307,59 @@ def _parse_env_file(env_path: Path) -> dict[str, str]:
     return env_vars
 
 
+def _is_nested_basemodel_annotation(annotation: Any) -> bool:
+    """Determine if a field type annotation resolves to a Pydantic BaseModel subclass."""
+    if annotation is None:
+        return False
+
+    if py_inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+        return True
+
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _is_nested_basemodel_annotation(args[0]) if args else False
+
+    if origin is Union or origin is types.UnionType:
+        return any(
+            _is_nested_basemodel_annotation(arg)
+            for arg in get_args(annotation)
+            if arg is not type(None)
+        )
+
+    return False
+
+
+def _format_env_line(field_name: str, field_info: Any) -> str:
+    """Format a Settings field into a safe `.env` assignment or commented placeholder."""
+    default_val = field_info.default
+
+    if _is_nested_basemodel_annotation(field_info.annotation) or isinstance(default_val, BaseModel):
+        return f"# {field_name}="
+
+    if default_val is PydanticUndefined or default_val is None:
+        return f"# {field_name}="
+
+    if isinstance(default_val, bool):
+        return f"{field_name}={default_val}"
+
+    if isinstance(default_val, (int, float)):
+        return f"{field_name}={default_val}"
+
+    if isinstance(default_val, (list, dict, tuple, set)):
+        serializable = (
+            list(default_val) if isinstance(default_val, (tuple, set)) else default_val
+        )
+        return f"{field_name}={json.dumps(serializable)}"
+
+    if isinstance(default_val, str):
+        if not default_val or any(ch.isspace() or ch in ('#', '"', "'", "=") for ch in default_val):
+            return f"{field_name}={json.dumps(default_val)}"
+        return f"{field_name}={default_val}"
+
+    return f"{field_name}={default_val!s}"
+
+
 def run_server(
     app: str | None = None,
     host: str | None = None,
@@ -316,12 +374,12 @@ def run_server(
     """Launch development or production server using hierarchical configuration precedence.
 
     Resolves server settings using the cascading hierarchy: CLI Argument > .env File > Defaults.
-    Forwards any arbitrary standard Uvicorn parameters transparently.
+    Forwards `ENV_FILE` and arbitrary standard Uvicorn parameters transparently to the child process.
 
     Args:
         app: Target application import string (e.g. 'main:app').
         host: Target network interface to bind.
-        port: Target TCP port number.
+        port: TCP port number.
         reload: Flag to enable/disable auto-reload on code modifications.
         workers: Total worker processes count.
         log_level: Logging verbosity level.
@@ -330,7 +388,9 @@ def run_server(
         extra_args: Additional unparsed arguments forwarded directly to Uvicorn.
     """
     work_dir = project_dir or Path.cwd()
-    target_env_file = work_dir / (env_file or ".env")
+    effective_env_arg = env_file or os.getenv("ENV_FILE")
+    env_path = Path(effective_env_arg or ".env")
+    target_env_file = env_path if env_path.is_absolute() else (work_dir / env_path)
     env_vars = _parse_env_file(target_env_file)
 
     target_app = app or env_vars.get("APP_MODULE") or env_vars.get("UVICORN_APP") or "main:app"
@@ -392,6 +452,8 @@ def run_server(
     env["PYTHONPATH"] = (
         f"{work_dir!s}{os.pathsep}{current_pythonpath}" if current_pythonpath else str(work_dir)
     )
+    if effective_env_arg:
+        env["ENV_FILE"] = str(target_env_file)
 
     cmd = [
         sys.executable,
@@ -474,13 +536,10 @@ def gen_env(
         )
         sys.exit(1)
 
-    env_lines = []
-    for field_name, field_info in settings_class.model_fields.items():
-        default_val = field_info.default
-        if default_val is PydanticUndefined or default_val is None:
-            env_lines.append(f"{field_name}=")
-        else:
-            env_lines.append(f"{field_name}={default_val!s}")
+    env_lines = [
+        _format_env_line(field_name, field_info)
+        for field_name, field_info in settings_class.model_fields.items()
+    ]
 
     try:
         with open(out_path, "w", encoding="utf-8") as f:
