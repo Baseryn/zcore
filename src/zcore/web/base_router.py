@@ -81,6 +81,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         max_lookup_size: Maximum records threshold allowed in lookup responses.
         max_page_size: Maximum records threshold allowed across general list queries.
         default_page_size: Fallback record count when not specified in query requests.
+        search_include_count: Whether search endpoint pagination executes a total count query.
+        lookup_include_count: Whether lookup endpoint pagination executes a total count query.
         service: Business service callable class.
         pk_type: Optional explicit primary key type or sequence of types. If None, auto-resolved
             from model metadata.
@@ -103,6 +105,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
     max_lookup_size: int | None = None
     max_page_size: int | None = None
     default_page_size: int | None = None
+    search_include_count: bool = True
+    lookup_include_count: bool = False
     service: Any = None
     pk_type: type[Any] | tuple[type[Any], ...] | None = None
 
@@ -1174,6 +1178,58 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             return await service.post_get(record)
         return record
 
+    def _build_search_pagination(
+        self,
+        search_in: SearchRequest,
+        *,
+        default_size: int,
+        max_size: int,
+        include_count: bool,
+    ) -> Any:
+        """Build pagination parameters from router configuration and search input.
+
+        Args:
+            search_in: Validated SearchRequest payload.
+            default_size: Effective default page size fallback.
+            max_size: Effective maximum page size cap.
+            include_count: Whether page-number pagination executes a total count query.
+
+        Returns:
+            Configured pagination parameters instance with `_max_size` bound.
+        """
+        from zcore.db.pagination import CursorParams, PageNumberParams
+
+        raw_size = search_in.size if search_in.size is not None else default_size
+        effective_size = min(max(raw_size, 1), max_size)
+        params_cls = getattr(self.pagination_class, "params_class", None)
+
+        if params_cls is CursorParams:
+            sort_field = search_in.sort[0].field if search_in.sort else None
+            sort_order = search_in.sort[0].order if search_in.sort else None
+            pagination: Any = CursorParams(
+                cursor=search_in.cursor,
+                size=effective_size,
+                cursor_field=sort_field,
+                order=sort_order,
+            )
+        elif params_cls is not None and params_cls is not PageNumberParams:
+            payload = {
+                k: v
+                for k, v in search_in.model_dump().items()
+                if k in getattr(params_cls, "model_fields", {})
+            }
+            payload["size"] = effective_size
+            pagination = params_cls.model_validate(payload)
+        else:
+            pagination = PageNumberParams(
+                page=search_in.page,
+                size=effective_size,
+                include_count=include_count,
+            )
+
+        pagination._max_size = max_size
+        return pagination
+
     async def create_endpoint(self, data_in: Any, service: BaseService) -> ResponseWrapper:
         """Execute the POST creation transaction.
 
@@ -1246,26 +1302,16 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         Returns:
             The matching model records wrapped in a ResponseWrapper.
         """
-        from zcore.db.pagination import CursorParams, PageNumberParams, PaginatedResult
+        from zcore.db.pagination import PaginatedResult
 
         default_size = self.default_page_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
         max_size = self.max_page_size or getattr(settings, "PAGINATION_MAX_SIZE", 100)
-        raw_size = search_in.size if search_in.size is not None else default_size
-        effective_size = min(max(raw_size, 1), max_size)
-
-        if self.pagination_class and self.pagination_class.params_class == CursorParams:
-            sort_field = search_in.sort[0].field if search_in.sort else None
-            sort_order = search_in.sort[0].order if search_in.sort else None
-            pagination: Any = CursorParams(
-                cursor=search_in.cursor,
-                size=effective_size,
-                cursor_field=sort_field,
-                order=sort_order,
-            )
-        else:
-            pagination = PageNumberParams(page=search_in.page, size=effective_size)
-
-        pagination._max_size = max_size
+        pagination = self._build_search_pagination(
+            search_in,
+            default_size=default_size,
+            max_size=max_size,
+            include_count=self.search_include_count,
+        )
 
         result = await service.search(search_in, pagination)
         if isinstance(result, PaginatedResult):
@@ -1284,7 +1330,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         Returns:
             Optimized, projected entity records wrapped in a ResponseWrapper.
         """
-        from zcore.db.pagination import CursorParams, PageNumberParams, PaginatedResult
+        from zcore.db.pagination import PaginatedResult
 
         allowed_fields = self._get_effective_lookup_fields()
         self._validate_lookup_request(search_in, allowed_fields)
@@ -1296,26 +1342,15 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         )
         default_limit = self.default_page_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
 
-        raw_size = search_in.size if search_in.size is not None else default_limit
-        effective_size = min(max(raw_size, 1), max_limit)
-        search_in.size = effective_size
+        pagination = self._build_search_pagination(
+            search_in,
+            default_size=default_limit,
+            max_size=max_limit,
+            include_count=self.lookup_include_count,
+        )
+        search_in.size = pagination.size
 
         load_fields, loader_options = self._resolve_lookup_projections()
-
-        sort_field = search_in.sort[0].field if search_in.sort else None
-        sort_order = search_in.sort[0].order if search_in.sort else None
-
-        if self.pagination_class and self.pagination_class.params_class == CursorParams:
-            pagination: Any = CursorParams(
-                cursor=search_in.cursor,
-                size=effective_size,
-                cursor_field=sort_field,
-                order=sort_order,
-            )
-        else:
-            pagination = PageNumberParams(page=search_in.page, size=effective_size)
-
-        pagination._max_size = max_limit
 
         result = await service.search(
             search_in,

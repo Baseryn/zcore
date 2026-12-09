@@ -12,7 +12,7 @@ from pathlib import Path as StdPath
 
 import aiofiles
 import structlog
-from anyio import Path
+from anyio import Path, to_thread
 from fastapi import UploadFile
 
 from zcore.exceptions.base import AppException
@@ -160,7 +160,7 @@ class LocalStorageProvider(StorageProvider):
         Raises:
             AppException: If path traversal is detected or a filesystem write failure occurs.
         """
-        self._validate_file(file)
+        await to_thread.run_sync(self._validate_file, file)
 
         try:
             physical_path, web_url = await self._resolve_destination(

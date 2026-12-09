@@ -145,8 +145,9 @@ class TestDatabaseSandbox(ZTestFixture):
     """Fixture ensuring `db_manager` targets the test database rather than `DATABASE_URL`.
 
     Temporarily switches `db_manager` to `db_url` (or `Settings.DATABASE_TEST_URL`) before
-    application lifespan and transaction rollback fixtures run, then restores the previous
-    engine and session factory cleanly on teardown.
+    application lifespan and transaction rollback fixtures run, protects the active test
+    engine from premature disposal during `AppLifespan` teardown, and restores the previous
+    engine, session factory, and close hook cleanly on teardown.
     """
 
     def __init__(
@@ -165,6 +166,7 @@ class TestDatabaseSandbox(ZTestFixture):
         self.allow_non_test_db = allow_non_test_db
         self._original_engine: AsyncEngine | None = None
         self._original_session_factory: Any = None
+        self._original_close: Any = None
         self._created_engine: AsyncEngine | None = None
 
     async def setUp(self) -> None:
@@ -176,6 +178,7 @@ class TestDatabaseSandbox(ZTestFixture):
 
         self._original_engine = getattr(db_manager, "_engine", None)
         self._original_session_factory = getattr(db_manager, "_session_factory", None)
+        self._original_close = db_manager.close
 
         if (
             self._original_engine is None
@@ -184,8 +187,16 @@ class TestDatabaseSandbox(ZTestFixture):
             db_manager.init_app(db_url=target_url)
             self._created_engine = db_manager._engine
 
+        async def _noop_close() -> None:
+            return None
+
+        db_manager.close = _noop_close  # type: ignore[method-assign]
+
     async def tearDown(self) -> None:
         """Dispose any temporary test engine and restore the prior `db_manager` state."""
+        if self._original_close is not None:
+            db_manager.close = self._original_close  # type: ignore[method-assign]
+
         if self._created_engine is not None:
             await self._created_engine.dispose()
             self._created_engine = None

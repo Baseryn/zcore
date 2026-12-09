@@ -43,19 +43,27 @@ class Zchema(BaseModel):
 
         action = ctx.get("action")
         restricted = ctx.restricted_fields
+        schema_fields = set(cls.model_fields.keys())
 
         action_prefix = f"{model_name}.{action}." if action else None
         global_prefix = f"{model_name}."
 
         for path in restricted:
-            if path == model_name or (action and path == f"{model_name}.{action}"):
+            if path == model_name:
                 relative_paths.add("*")
+            elif action and path == f"{model_name}.{action}":
+                if action in schema_fields:
+                    relative_paths.add(action)
+                else:
+                    relative_paths.add("*")
             elif action_prefix and path.startswith(action_prefix):
                 relative_paths.add(path[len(action_prefix) :])
             elif path.startswith(global_prefix):
                 remaining = path[len(global_prefix) :]
                 parts = remaining.split(".", 1)
-                if parts[0] in STANDARD_ACTIONS:
+                if parts[0] in STANDARD_ACTIONS and not (
+                    len(parts) == 1 and parts[0] in schema_fields
+                ):
                     if action != parts[0]:
                         continue
                     relative_paths.add(parts[1] if len(parts) > 1 else "*")

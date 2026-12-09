@@ -238,7 +238,6 @@ class BaseCache(Generic[T]):
         if client:
             try:
                 await client.delete(full_key)
-                return
             except Exception as e:
                 logger.error(f"Redis delete failed in '{self.prefix}': {e}")
 
