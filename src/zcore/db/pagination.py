@@ -76,6 +76,7 @@ class PageNumberParams(BaseModel):
     def _validate_and_bound_size(self) -> "PageNumberParams":
         if self.size is not None and self.size < 1:
             self.size = 1
+
         return self
 
 
@@ -100,6 +101,7 @@ class CursorParams(BaseModel):
     def _validate_and_bound_size(self) -> "CursorParams":
         if self.size is not None and self.size < 1:
             self.size = 1
+
         return self
 
 
@@ -210,9 +212,12 @@ class PageNumberPagination(BasePagination[T]):
             existing_keys: set[str] = set()
             for clause in existing_order:
                 elem = getattr(clause, "element", clause)
+                elem_table = getattr(elem, "table", None)
+                if elem_table is not None and elem_table not in mapper.tables:
+                    continue
                 elem_key = (
                     get_orm_attr_key(mapper, elem)
-                    if hasattr(elem, "table")
+                    if elem_table is not None
                     else getattr(elem, "key", None)
                 )
                 if elem_key:
@@ -458,6 +463,7 @@ class CursorPagination(BasePagination[T]):
         current_action = ctx.get("action")
 
         effective_order = (params.order or self.order or "desc").lower()
+
         if effective_order not in ("asc", "desc"):
             raise ValidationError(
                 message=f"Invalid cursor order: '{effective_order}'. Expected 'asc' or 'desc'."
@@ -469,9 +475,12 @@ class CursorPagination(BasePagination[T]):
             modifier = getattr(clause, "modifier", None)
             direction = "desc" if modifier is operators.desc_op else "asc"
             elem = getattr(clause, "element", clause)
+            elem_table = getattr(elem, "table", None)
+            if elem_table is not None and elem_table not in mapper.tables:
+                continue
             elem_key = (
                 get_orm_attr_key(mapper, elem)
-                if hasattr(elem, "table")
+                if elem_table is not None
                 else getattr(elem, "key", None)
             )
             if elem_key and elem_key in valid_columns and elem_key not in existing_seen_keys:
@@ -522,7 +531,7 @@ class CursorPagination(BasePagination[T]):
         }
 
         dialect_name = self._get_dialect_name(session)
-        supports_nulls_last = dialect_name != "mysql"
+        supports_nulls_last = dialect_name not in ("mysql", "mariadb")
 
         if cursor_data:
             raw_pk = cursor_data["pks"] if "pks" in cursor_data else cursor_data.get("pk")
@@ -576,9 +585,12 @@ class CursorPagination(BasePagination[T]):
                     lookup_query = scoper(lookup_query)
                 lookup_res = await session.execute(lookup_query.limit(1))
                 boundary_row = lookup_res.first()
-                if boundary_row is not None:
-                    for col_attr, val in zip(missing_restricted_cols, boundary_row, strict=True):
-                        server_resolved_map[col_attr.key] = val
+                if boundary_row is None:
+                    raise ValidationError(
+                        message="Cursor is no longer valid because the boundary record is unavailable."
+                    )
+                for col_attr, val in zip(missing_restricted_cols, boundary_row, strict=True):
+                    server_resolved_map[col_attr.key] = val
 
             raw_extra_values = cursor_data.get("values")
             extra_values_map = raw_extra_values if isinstance(raw_extra_values, dict) else {}
@@ -617,7 +629,9 @@ class CursorPagination(BasePagination[T]):
                 zip(active_keyset_specs, keyset_vals, strict=True)
             ):
                 is_nullable = bool(getattr(k_col, "nullable", True))
-                nulls_are_last = supports_nulls_last or (dialect_name == "mysql" and k_dir == "desc")
+                nulls_are_last = supports_nulls_last or (
+                    dialect_name in ("mysql", "mariadb") and k_dir == "desc"
+                )
                 cmp_expr: Any = None
 
                 if nulls_are_last:

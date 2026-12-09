@@ -692,7 +692,11 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             stmt = delete(self.model).where(ids_condition).returning(self.model)
             result = await self.db.scalars(stmt)
             await self.db.flush()
-            return list(result.all())
+            records = list(result.all())
+            for record in records:
+                if record in self.db:
+                    self.db.expunge(record)
+            return records
         else:
             query = select(self.model).where(ids_condition)
             records_res = await self.db.execute(query)

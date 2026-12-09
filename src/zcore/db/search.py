@@ -110,9 +110,9 @@ class SearchRequest(BaseModel):
         cursor: Keyset pagination indicator. Defaults to None.
     """
 
-    filters: list[FilterItem] | None = []
-    include: list[str] | None = []
-    sort: list[SortItem] | None = []
+    filters: list[FilterItem] | None = Field(default_factory=list)
+    include: list[str] | None = Field(default_factory=list)
+    sort: list[SortItem] | None = Field(default_factory=list)
     size: int | None = None
     page: int = Field(default=1, ge=1)
     cursor: str | None = None
@@ -215,15 +215,23 @@ class SearchEngine:
 
                 accumulated_path: list[str] = []
                 current_model = self.model
-                for part in parts:
+                for i, part in enumerate(parts):
                     accumulated_path.append(part)
                     current_path = ".".join(accumulated_path)
-                    if self._is_path_restricted(current_path, restricted) or is_field_restricted(
-                        part, current_model, restricted, action=current_action
+                    remaining_path = ".".join(parts[i:])
+                    if (
+                        self._is_path_restricted(current_path, restricted)
+                        or is_field_restricted(
+                            part, current_model, restricted, action=current_action
+                        )
+                        or is_field_restricted(
+                            remaining_path, current_model, restricted, action=current_action
+                        )
                     ):
                         raise ForbiddenError(
                             message=f"Access to relation path '{current_path}' is restricted."
                         )
+
                     rel = inspect(current_model).relationships.get(part)
                     if not rel:
                         raise ValidationError(message=f"Invalid include relation path: '{path}'")
@@ -310,7 +318,7 @@ class SearchEngine:
         if not f.fields:
             return
 
-        allowed_tuple_ops = ("in", "not_in", "eq", "ne")
+        allowed_tuple_ops = ("in", "not_in", "eq", "ne", "not")
         if f.op not in allowed_tuple_ops:
             raise ValidationError(
                 message=f"Operator '{f.op}' is not supported for composite 'fields' filters. "

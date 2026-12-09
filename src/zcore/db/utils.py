@@ -237,13 +237,21 @@ def coerce_column_value(col: Any, value: Any) -> Any:
                 raise ValueError(f"Cannot parse boolean from '{value}'")
             return bool(value)
 
-        if python_type is int and isinstance(value, str):
-            return int(value.strip())
+        if python_type is int:
+            if isinstance(value, bool):
+                raise ValueError(f"Cannot parse int from boolean '{value}'")
+            if isinstance(value, str):
+                return int(value.strip())
 
-        if python_type is float and isinstance(value, str):
-            return float(value.strip())
+        if python_type is float:
+            if isinstance(value, bool):
+                raise ValueError(f"Cannot parse float from boolean '{value}'")
+            if isinstance(value, str):
+                return float(value.strip())
 
         if python_type is Decimal and isinstance(value, (str, int, float)):
+            if isinstance(value, bool):
+                raise ValueError(f"Cannot parse Decimal from boolean '{value}'")
             return Decimal(str(value).strip()) if isinstance(value, float) else Decimal(value)
 
     except (ValueError, TypeError) as e:

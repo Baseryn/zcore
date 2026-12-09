@@ -2,8 +2,8 @@
 
 This module coordinates transactional business boundaries across distributed and
 modular monolith services. It supports re-entrant and nested execution scopes through
-depth-aware propagation, ensuring that changes are committed atomically by the root
-boundary while buffering domain events until transactions succeed.
+depth-aware propagation and database savepoints, ensuring that changes are committed
+atomically by the root boundary while buffering domain events until transactions succeed.
 """
 
 from typing import Any
@@ -21,8 +21,8 @@ class UnitOfWork:
 
     Ensures that domain events are only dispatched after their associated database
     modifications have successfully committed. Implements re-entrant depth-aware
-    context management to safely coordinate nested transactions across independent
-    domain modules.
+    context management with savepoint isolation to safely coordinate nested transactions
+    across independent domain modules.
 
     Attributes:
         session: The underlying asynchronous database connection.
@@ -46,7 +46,11 @@ class UnitOfWork:
         if "uow_events" not in self.session.info:
             self.session.info["uow_events"] = []
 
+        if "uow_savepoints" not in self.session.info:
+            self.session.info["uow_savepoints"] = []
+
         self._pending_events: list[tuple[str, Any]] = self.session.info["uow_events"]
+        self._savepoints: list[tuple[int, Any, int]] = self.session.info["uow_savepoints"]
 
     def register_event(self, event_name: str, payload: Any) -> None:
         """Queue a domain event for post-commit dispatch.
@@ -93,7 +97,21 @@ class UnitOfWork:
                 )
 
     async def rollback(self) -> None:
-        """Roll back the database session, clear event buffers, and reset transaction depth."""
+        """Roll back the active savepoint or root database session and discard scoped events."""
+        current_depth = self.session.info.get("uow_depth", 0)
+        if self._savepoints and self._savepoints[-1][0] == current_depth:
+            _, savepoint, event_checkpoint = self._savepoints.pop()
+            del self._pending_events[event_checkpoint:]
+            if savepoint is not None:
+                await savepoint.rollback()
+            else:
+                await self.session.rollback()
+            return
+
+        if current_depth > 1:
+            return
+
+        self._savepoints.clear()
         self.session.info["uow_depth"] = 0
         self.session.info["uow_managed"] = False
         self._pending_events.clear()
@@ -102,35 +120,66 @@ class UnitOfWork:
     async def __aenter__(self) -> "UnitOfWork":
         """Enter the asynchronous context manager block.
 
-        Increments the active nesting depth on the session and registers the unit-of-work
-        lifecycle boundary.
+        Increments the active nesting depth on the session, opens a database savepoint
+        for nested scopes, and registers the unit-of-work lifecycle boundary.
 
         Returns:
             The active UnitOfWork instance.
         """
         current_depth = self.session.info.get("uow_depth", 0)
-        self.session.info["uow_depth"] = current_depth + 1
+        next_depth = current_depth + 1
+        self.session.info["uow_depth"] = next_depth
         self.session.info["uow_managed"] = True
+
+        if next_depth > 1:
+            event_checkpoint = len(self._pending_events)
+            savepoint = (
+                await self.session.begin_nested()
+                if hasattr(self.session, "begin_nested")
+                else None
+            )
+            self._savepoints.append((next_depth, savepoint, event_checkpoint))
+
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Exit the asynchronous context manager block.
 
-        Safely manages transaction completion by rolling back if an error occurred,
-        or committing only when exiting the outermost root transaction boundary.
+        Safely manages transaction completion by rolling back the active savepoint or
+        root session on failure, releasing nested savepoints cleanly, and committing
+        only when exiting the outermost root transaction boundary.
 
         Args:
             exc_type: The type of exception raised inside the block, if any.
             exc_val: The exception instance raised, if any.
             exc_tb: The traceback associated with the exception, if any.
         """
-        current_depth = max(0, self.session.info.get("uow_depth", 1) - 1)
-        self.session.info["uow_depth"] = current_depth
+        previous_depth = self.session.info.get("uow_depth", 1)
+        current_depth = max(0, previous_depth - 1)
 
         if exc_type is not None:
-            self.session.info["uow_managed"] = False
-            self.session.info["uow_depth"] = 0
-            await self.rollback()
+            if previous_depth > 1:
+                if self._savepoints and self._savepoints[-1][0] == previous_depth:
+                    _, savepoint, event_checkpoint = self._savepoints.pop()
+                    del self._pending_events[event_checkpoint:]
+                    if savepoint is not None:
+                        await savepoint.rollback()
+                    else:
+                        await self.session.rollback()
+                self.session.info["uow_depth"] = current_depth
+            else:
+                self._savepoints.clear()
+                self.session.info["uow_managed"] = False
+                self.session.info["uow_depth"] = 0
+                await self.rollback()
+            return
+
+        self.session.info["uow_depth"] = current_depth
+        if previous_depth > 1:
+            if self._savepoints and self._savepoints[-1][0] == previous_depth:
+                _, savepoint, _ = self._savepoints.pop()
+                if savepoint is not None:
+                    await savepoint.commit()
         elif current_depth == 0:
             self.session.info["uow_managed"] = False
             await self.commit()
