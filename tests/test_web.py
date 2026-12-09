@@ -1,13 +1,12 @@
 import asyncio
 import datetime
-import inspect
 import uuid
 from contextlib import asynccontextmanager, suppress
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import APIRouter, FastAPI
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, Uuid
@@ -135,6 +134,11 @@ class TargetService:
     async def get(self, id: uuid.UUID) -> DummyOut:
         return DummyOut(id=str(id), name=self.payload["name"], password=self.payload["password"])
 
+    async def get_by_pk(self, target: Any) -> DummyOut:
+        return DummyOut(
+            id=str(target), name=self.payload["name"], password=self.payload["password"]
+        )
+
     async def get_list(self, pagination: Any = None) -> list[Any]:
         return []
 
@@ -148,6 +152,9 @@ class MockFullService:
 
     async def get(self, id: uuid.UUID) -> DummyOut:
         return DummyOut(id=str(id), name="retrieved", password="safe")
+
+    async def get_by_pk(self, target: Any) -> DummyOut:
+        return DummyOut(id=str(target), name="retrieved", password="safe")
 
     async def get_list(self, pagination: Any = None) -> Any:
         data = [DummyOut(id="1", name="n1", password="s1")]
@@ -166,33 +173,6 @@ class MockFullService:
 
     async def delete(self, id: uuid.UUID, force: bool = False) -> None:
         self.deleted_ids.append((id, force))
-
-
-def clean_endpoint_signature(endpoint: Any) -> Any:
-    sig = inspect.signature(endpoint)
-    parameters = list(sig.parameters.values())
-    new_params = [p for p in parameters if p.kind != inspect.Parameter.VAR_KEYWORD]
-    globals_dict = {"_orig_endpoint": endpoint}
-    param_strs = []
-    call_strs = []
-    for i, p in enumerate(new_params):
-        name = p.name
-        if p.default is not inspect.Parameter.empty:
-            globals_dict[f"_default_{i}"] = p.default
-            param_strs.append(f"{name}=_default_{i}")
-        else:
-            param_strs.append(name)
-        call_strs.append(f"{name}={name}")
-    param_line = ", ".join(param_strs)
-    call_line = ", ".join(call_strs)
-    func_code = (
-        f"async def clean_endpoint({param_line}):\n    return await _orig_endpoint({call_line})"
-    )
-    local_dict: dict[str, Any] = {}
-    exec(func_code, globals_dict, local_dict)
-    clean_func = local_dict["clean_endpoint"]
-    clean_func.__annotations__ = endpoint.__annotations__
-    return clean_func
 
 
 @pytest.mark.parametrize(
@@ -267,15 +247,6 @@ async def test_router_schema_projection_pruning(
     expected_payload_out: dict[str, Any],
     expected_vary: list[str],
 ) -> None:
-    original_add_api_route = APIRouter.add_api_route
-
-    def patched_add_api_route(
-        self: Any, path: Any, endpoint: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        clean_endpoint = clean_endpoint_signature(endpoint)
-        return original_add_api_route(self, path, clean_endpoint, *args, **kwargs)
-
-    monkeypatch.setattr(APIRouter, "add_api_route", patched_add_api_route)
     monkeypatch.setattr(
         ZContext, "restricted_fields", property(lambda self: frozenset(restricted_fields))
     )
@@ -346,17 +317,7 @@ async def test_request_id_middleware(
 
 
 @pytest.mark.anyio
-async def test_router_full_crud_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
-    original_add_api_route = APIRouter.add_api_route
-
-    def patched_add_api_route(
-        self: Any, path: Any, endpoint: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        return original_add_api_route(
-            self, path, clean_endpoint_signature(endpoint), *args, **kwargs
-        )
-
-    monkeypatch.setattr(APIRouter, "add_api_route", patched_add_api_route)
+async def test_router_full_crud_endpoints() -> None:
     app = FastAPI()
     service_inst = MockFullService()
     container.register_singleton(MockFullService, service_inst)
@@ -412,17 +373,7 @@ async def test_router_full_crud_endpoints(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.anyio
-async def test_router_lookup_endpoint_execution(monkeypatch: pytest.MonkeyPatch) -> None:
-    original_add_api_route = APIRouter.add_api_route
-
-    def patched_add_api_route(
-        self: Any, path: Any, endpoint: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        return original_add_api_route(
-            self, path, clean_endpoint_signature(endpoint), *args, **kwargs
-        )
-
-    monkeypatch.setattr(APIRouter, "add_api_route", patched_add_api_route)
+async def test_router_lookup_endpoint_execution() -> None:
     app = FastAPI()
     register_exception_handlers(app)
 
@@ -714,7 +665,9 @@ async def test_stream_manager_pubsub_lifecycle(monkeypatch: pytest.MonkeyPatch) 
         with suppress(asyncio.QueueFull):
             queue.put_nowait({"msg": f"flood_{i}"})
     await sm._local_publish(u_id, {"msg": "overflow"})
-    assert u_id not in sm.users_queues
+    assert u_id in sm.users_queues
+    assert queue.qsize() == 100
+    assert queue.get_nowait() == {"msg": "flood_1"}
     await sm.unsubscribe(u_id, queue)
     assert sm._pubsub_task is None
     init_stream_redis(None)
@@ -1017,19 +970,7 @@ def test_zchema_private_fields_input_filtering_for_guest() -> None:
 
 
 @pytest.mark.anyio
-async def test_router_search_with_cursor_pagination_and_sort(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original_add_api_route = APIRouter.add_api_route
-
-    def patched_add_api_route(
-        self: Any, path: Any, endpoint: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        return original_add_api_route(
-            self, path, clean_endpoint_signature(endpoint), *args, **kwargs
-        )
-
-    monkeypatch.setattr(APIRouter, "add_api_route", patched_add_api_route)
+async def test_router_search_with_cursor_pagination_and_sort() -> None:
     app = FastAPI()
 
     service_inst = MockCursorSearchService()

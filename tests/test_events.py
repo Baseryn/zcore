@@ -74,7 +74,7 @@ async def test_subscribe_and_unsubscribe(event_name: str) -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("event_name", [f"perf_{uuid.uuid4().hex[:6]}"])
 async def test_dispatch_sync_and_async(event_name: str) -> None:
-    dispatcher = EventDispatcher()
+    dispatcher = EventDispatcher(concurrent_dispatch=True)
 
     async def async_handler_1() -> float:
         await asyncio.sleep(0.05)
@@ -285,7 +285,7 @@ async def test_nested_event_dispatching() -> None:
 
 @pytest.mark.anyio
 async def test_error_during_sync_preparation() -> None:
-    dispatcher = EventDispatcher()
+    dispatcher = EventDispatcher(concurrent_dispatch=True)
 
     def bad_sync() -> None:
         raise RuntimeError("Fail during preparation")

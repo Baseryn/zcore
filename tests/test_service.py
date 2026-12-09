@@ -397,8 +397,10 @@ async def test_service_restore_hooks() -> None:
     mock_db.info = {"uow_managed": True}
     mock_repo = AsyncMock()
     mock_repo.db = mock_db
+    mock_repo._supports_soft_delete = MagicMock(return_value=True)
 
     record = ServiceTestModel(id=1, name="Revived")
+    mock_repo.get_by_pk.return_value = record
     mock_repo.restore.return_value = record
 
     service = HookTrackingService(ServiceTestModel, mock_repo)
@@ -431,6 +433,8 @@ async def test_service_restore_multi_hooks() -> None:
 @pytest.mark.anyio
 async def test_service_restore_not_found() -> None:
     mock_repo = AsyncMock()
+    mock_repo._supports_soft_delete = MagicMock(return_value=True)
+    mock_repo.get_by_pk.return_value = None
     mock_repo.restore.return_value = None
 
     service = HookTrackingService(ServiceTestModel, mock_repo)

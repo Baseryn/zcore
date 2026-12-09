@@ -235,6 +235,7 @@ async def test_uow_event_handler_failure_gracefulness() -> None:
 @pytest.mark.anyio
 async def test_uow_db_commit_failure() -> None:
     session = AsyncMock()
+    session.info = {}
     dispatcher = AsyncMock()
     uow = UnitOfWork(session, dispatcher)
 
@@ -246,7 +247,7 @@ async def test_uow_db_commit_failure() -> None:
 
     session.rollback.assert_called_once()
     dispatcher.dispatch.assert_not_called()
-    assert len(uow._pending_events) == 1
+    assert len(uow._pending_events) == 0
 
 
 @pytest.mark.anyio

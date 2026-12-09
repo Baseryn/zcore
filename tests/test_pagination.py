@@ -412,22 +412,37 @@ async def test_cursor_pagination_drift_prevention(db_session: Any) -> None:
     assert page2.data[0].id == 10
 
 
-def test_dynamic_pagination_params_bounding() -> None:
+@pytest.mark.anyio
+async def test_dynamic_pagination_params_bounding(db_session: Any) -> None:
     with (
         patch.object(settings, "PAGINATION_DEFAULT_SIZE", 15),
         patch.object(settings, "PAGINATION_MAX_SIZE", 50),
     ):
         p1 = PageNumberParams()
-        assert p1.size == 15
+        assert p1.size is None
+        res_p1 = await PageNumberPagination().paginate(
+            db_session, select(PaginationTestModel), p1, PaginationTestModel
+        )
+        assert res_p1.meta["size"] == 15
 
         p2 = PageNumberParams(size=100)
-        assert p2.size == 50
+        res_p2 = await PageNumberPagination().paginate(
+            db_session, select(PaginationTestModel), p2, PaginationTestModel
+        )
+        assert res_p2.meta["size"] == 50
 
         p3 = PageNumberParams(size=-5)
         assert p3.size == 1
 
         c1 = CursorParams()
-        assert c1.size == 15
+        assert c1.size is None
+        res_c1 = await CursorPagination().paginate(
+            db_session, select(PaginationTestModel), c1, PaginationTestModel
+        )
+        assert res_c1.meta["size"] == 15
 
         c2 = CursorParams(size=200)
-        assert c2.size == 50
+        res_c2 = await CursorPagination().paginate(
+            db_session, select(PaginationTestModel), c2, PaginationTestModel
+        )
+        assert res_c2.meta["size"] == 50

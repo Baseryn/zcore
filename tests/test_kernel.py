@@ -236,11 +236,13 @@ async def test_shutdown_failures_robustness() -> None:
     kernel.add_plugin(TrackedPlugin("A", [], log))
     kernel.add_plugin(TrackedPlugin("B", ["A"], log, fail_phase="on_shutdown"))
     kernel.setup(app)
-    with pytest.raises(ValueError, match="on_shutdown failure"):
+    with patch("zcore.kernel.engine.logger.exception") as mock_log_exc:
         async with kernel.lifespan(app):
             pass
+        mock_log_exc.assert_called_once()
+        assert mock_log_exc.call_args[1]["plugin"] == "B"
     assert "B:on_shutdown" not in log
-    assert "A:on_shutdown" not in log
+    assert "A:on_shutdown" in log
 
 
 def test_event_dispatcher_registration() -> None:

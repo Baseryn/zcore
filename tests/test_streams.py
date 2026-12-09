@@ -65,30 +65,34 @@ async def test_stream_pubsub_lifecycle(num_subscribers: int) -> None:
     ],
 )
 async def test_stream_queue_overflow(total_queues: int, overflow_index: int) -> None:
-    manager = StreamManager()
-    user_id = uuid.uuid4()
+    with patch.object(settings, "STREAM_QUEUE_MAXSIZE", 2):
+        manager = StreamManager()
+        user_id = uuid.uuid4()
 
-    queues: list[asyncio.Queue[Any]] = []
-    for _ in range(total_queues):
-        q = await manager.subscribe(user_id)
-        queues.append(q)
+        queues: list[asyncio.Queue[Any]] = []
+        for _ in range(total_queues):
+            q = await manager.subscribe(user_id)
+            queues.append(q)
 
-    overflow_queue = queues[overflow_index]
-    overflow_queue.put_nowait = MagicMock(side_effect=asyncio.QueueFull)
+        overflow_queue = queues[overflow_index]
+        overflow_queue.put_nowait({"seq": 0})
+        overflow_queue.put_nowait({"seq": 1})
 
-    payload = {"alert": "system_overload"}
-    await manager.publish(user_id, payload)
+        payload = {"alert": "system_overload"}
+        await manager.publish(user_id, payload)
 
-    assert overflow_queue not in manager.users_queues[user_id]
-    assert len(manager.users_queues[user_id]) == total_queues - 1
+        assert overflow_queue in manager.users_queues[user_id]
+        assert len(manager.users_queues[user_id]) == total_queues
+        assert overflow_queue.get_nowait() == {"seq": 1}
+        assert overflow_queue.get_nowait() == payload
 
-    for i, q in enumerate(queues):
-        if i != overflow_index:
-            received = await asyncio.wait_for(q.get(), timeout=1.0)
-            assert received == payload
+        for i, q in enumerate(queues):
+            if i != overflow_index:
+                received = await asyncio.wait_for(q.get(), timeout=1.0)
+                assert received == payload
 
-    for q in list(manager.users_queues.get(user_id, [])):
-        await manager.unsubscribe(user_id, q)
+        for q in list(manager.users_queues.get(user_id, [])):
+            await manager.unsubscribe(user_id, q)
 
 
 @pytest.mark.anyio
@@ -260,18 +264,27 @@ async def test_stream_multi_user_isolation() -> None:
 
 @pytest.mark.anyio
 async def test_stream_garbage_collection_on_all_queues_overflow() -> None:
-    manager = StreamManager()
-    user_id = uuid.uuid4()
+    with patch.object(settings, "STREAM_QUEUE_MAXSIZE", 2):
+        manager = StreamManager()
+        user_id = uuid.uuid4()
 
-    q1 = await manager.subscribe(user_id)
-    q2 = await manager.subscribe(user_id)
+        q1 = await manager.subscribe(user_id)
+        q2 = await manager.subscribe(user_id)
 
-    q1.put_nowait = MagicMock(side_effect=asyncio.QueueFull)
-    q2.put_nowait = MagicMock(side_effect=asyncio.QueueFull)
+        for q in (q1, q2):
+            q.put_nowait({"seq": 0})
+            q.put_nowait({"seq": 1})
 
-    await manager.publish(user_id, {"event": "overflow"})
+        await manager.publish(user_id, {"event": "overflow"})
 
-    assert user_id not in manager.users_queues
+        assert user_id in manager.users_queues
+        assert len(manager.users_queues[user_id]) == 2
+        for q in (q1, q2):
+            assert q.get_nowait() == {"seq": 1}
+            assert q.get_nowait() == {"event": "overflow"}
+
+        await manager.unsubscribe(user_id, q1)
+        await manager.unsubscribe(user_id, q2)
 
 
 @pytest.mark.anyio

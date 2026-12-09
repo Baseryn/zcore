@@ -570,7 +570,7 @@ async def test_search_numeric_coercion_from_string(db_session: Any, seed_data: N
     with pytest.raises(ValidationError) as exc_info:
         req_invalid = SearchRequest(filters=[FilterItem(field="id", op="eq", value="not_a_number")])
         engine.build_base_query(req_invalid)
-    assert "failed to coerce" in str(exc_info.value).lower()
+    assert "expected int" in str(exc_info.value).lower()
 
 
 @pytest.mark.parametrize(

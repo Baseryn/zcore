@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
+from zcore import __version__
 from zcore.cli import main
 from zcore.cli.commands import find_zcore_projects, is_zcore_project
 from zcore.cli.ui import console, print_banner
@@ -330,18 +331,18 @@ def test_scaffolded_templates_are_valid_python(
             compile(code, str(py_file), "exec")
 
 
-def test_cli_version_output_rc2() -> None:
+def test_cli_version_output_matches_package_version() -> None:
     with console.capture() as capture:
         test_args = ["zc", "--version"]
         with patch.object(sys, "argv", test_args):
             with pytest.raises(SystemExit) as exc_info:
                 main()
             assert exc_info.value.code == 0
-    assert "0.1.0-rc.3" in capture.get()
+    assert __version__ in capture.get()
 
     with console.capture() as capture:
         print_banner()
-    assert "0.1.0-rc.3" in capture.get()
+    assert __version__ in capture.get()
 
 
 def test_cli_scaffold_templates_use_database_settings_config(run_in_tmp_path: Path) -> None:
