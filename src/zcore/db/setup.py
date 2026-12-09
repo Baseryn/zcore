@@ -140,14 +140,31 @@ class DatabaseManager:
                 return
 
             compact_statement = " ".join(statement.split())
+            lowered_sql = compact_statement.lower().lstrip()
 
-            ignored_keywords = [
-                "pg_catalog",
-                "schema",
-                "standard_conforming_strings",
-                "transaction",
-            ]
-            if any(kw in compact_statement.lower() for kw in ignored_keywords):
+            control_prefixes = (
+                "begin",
+                "commit",
+                "rollback",
+                "savepoint",
+                "release savepoint",
+                "set transaction",
+                "show transaction",
+                "show standard_conforming_strings",
+                "select current_schema",
+                "select pg_",
+            )
+            system_namespaces = (
+                "pg_catalog.",
+                "information_schema.",
+                "sqlite_master",
+                "sqlite_temp_master",
+            )
+
+            if any(
+                lowered_sql == prefix or lowered_sql.startswith((prefix + " ", prefix + ";", prefix + "("))
+                for prefix in control_prefixes
+            ) or any(ns in lowered_sql for ns in system_namespaces):
                 return
 
             db_logger.info(

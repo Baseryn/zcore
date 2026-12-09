@@ -1,7 +1,7 @@
 """Soft Delete Mixin Module.
 
 This module provides the soft delete capability for SQLAlchemy declarative models,
-managing record suppression and restoration using timezone-aware timestamps.
+managing record suppression and restoration using UTC timezone-aware timestamps.
 """
 
 from datetime import datetime
@@ -9,7 +9,7 @@ from datetime import datetime
 from sqlalchemy import DateTime, Select
 from sqlalchemy.orm import Mapped, mapped_column
 
-from zcore.utils.timezone import now
+from zcore.utils.timezone import utc_now
 
 
 class SoftDeleteMixin:
@@ -31,7 +31,7 @@ class SoftDeleteMixin:
         return query.where(cls.deleted_at.is_(None))
 
     def soft_delete(self) -> None:
-        self.deleted_at = now()
+        self.deleted_at = utc_now()
 
     def restore(self) -> None:
         self.deleted_at = None

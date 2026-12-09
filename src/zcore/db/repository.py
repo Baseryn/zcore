@@ -18,8 +18,8 @@ from sqlalchemy.orm.interfaces import ExecutableOption
 
 from zcore.db.pagination import CursorPagination, CursorParams, PageNumberPagination
 from zcore.db.setup import Base
-from zcore.db.utils import coerce_column_value
-from zcore.utils.timezone import now
+from zcore.db.utils import coerce_column_value, get_orm_attr_key
+from zcore.utils.timezone import utc_now
 
 if TYPE_CHECKING:
     from zcore.db.search import SearchRequest
@@ -170,22 +170,25 @@ class AbstractRepository(Generic[ModelType]):
         """
         if not self.is_composite_pk:
             col = self.pks[0]
+            attr_key = self.pk_keys[0]
             if isinstance(target, self.model):
-                raw_val = getattr(target, col.key)
+                raw_val = getattr(target, attr_key)
             elif isinstance(target, dict):
-                if col.key in target:
+                if attr_key in target:
+                    raw_val = target[attr_key]
+                elif col.key in target:
                     raw_val = target[col.key]
                 elif col.name in target:
                     raw_val = target[col.name]
                 else:
                     raise ValueError(
-                        f"Missing required primary key '{col.key}' in mapping for '{self.model.__name__}'."
+                        f"Missing required primary key '{attr_key}' in mapping for '{self.model.__name__}'."
                     )
             elif isinstance(target, (tuple, list)):
                 if len(target) != 1:
                     raise ValueError(
                         f"Single primary key sequence for '{self.model.__name__}' requires "
-                        f"1 value ({col.key}), received {len(target)}."
+                        f"1 value ({attr_key}), received {len(target)}."
                     )
                 raw_val = target[0]
             else:
@@ -194,17 +197,19 @@ class AbstractRepository(Generic[ModelType]):
             return coerce_column_value(col, raw_val)
 
         if isinstance(target, self.model):
-            raw_values = tuple(getattr(target, col.key) for col in self.pks)
+            raw_values = tuple(getattr(target, attr_key) for attr_key in self.pk_keys)
         elif isinstance(target, dict):
             extracted: list[Any] = []
             missing: list[str] = []
-            for col in self.pks:
-                if col.key in target:
+            for col, attr_key in zip(self.pks, self.pk_keys, strict=True):
+                if attr_key in target:
+                    extracted.append(target[attr_key])
+                elif col.key in target:
                     extracted.append(target[col.key])
                 elif col.name in target:
                     extracted.append(target[col.name])
                 else:
-                    missing.append(col.key)
+                    missing.append(attr_key)
             if missing:
                 raise ValueError(
                     f"Incomplete composite primary key mapping for '{self.model.__name__}'. "
@@ -346,7 +351,7 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
         if options:
             query = query.options(*options) if isinstance(options, list) else query.options(options)
         result = await self.db.execute(query)
-        return result.scalars().first()
+        return result.unique().scalars().first()
 
     async def get_by_pk(
         self,
@@ -379,7 +384,7 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
         if options:
             query = query.options(*options) if isinstance(options, list) else query.options(options)
         result = await self.db.execute(query)
-        return result.scalars().first()
+        return result.unique().scalars().first()
 
     async def get_by_ids(
         self,
@@ -406,7 +411,7 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
         if options:
             query = query.options(*options) if isinstance(options, list) else query.options(options)
         result = await self.db.execute(query)
-        return result.scalars().all()
+        return result.unique().scalars().all()
 
     async def get_list(
         self,
@@ -437,7 +442,7 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
 
         if pagination is None:
             result = await self.db.execute(query)
-            return result.scalars().all()
+            return result.unique().scalars().all()
 
         paginator = (
             CursorPagination(
@@ -664,7 +669,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
 
         if not force and self._supports_soft_delete():
             supports_update_returning = bool(getattr(dialect, "update_returning", False))
-            deletion_time = now()
+            deletion_time = utc_now()
             stmt = (
                 update(self.model)
                 .where(ids_condition, self.model.deleted_at.is_(None))
@@ -799,7 +804,7 @@ class SearchRepositoryMixin(AbstractRepository[ModelType]):
         query = self._apply_filters(query)
         if pagination is None:
             result = await self.db.execute(query)
-            return result.scalars().all()
+            return result.unique().scalars().all()
 
         if isinstance(pagination, CursorParams):
             if pagination.cursor_field:
@@ -837,7 +842,7 @@ class BaseRepository(
         self.db = db
         mapper = inspect(self.model)
         self.pks = tuple(mapper.primary_key)
-        self.pk_keys = tuple(col.key for col in self.pks)
+        self.pk_keys = tuple(get_orm_attr_key(mapper, col) for col in self.pks)
         self.pk_names = tuple(col.name for col in self.pks)
         self.is_composite_pk = len(self.pks) > 1
         self._cursor_field = None
