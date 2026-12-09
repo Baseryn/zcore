@@ -40,17 +40,20 @@ def _ensure_eviction_task(interval: int | None = None) -> None:
         interval: Rest period duration in seconds between garbage collection sweeps.
     """
     global _eviction_task
-    raw_interval = interval or getattr(settings, "CACHE_EVICTION_INTERVAL", 60)
-    effective_interval: int = int(raw_interval) if raw_interval is not None else 60
+    raw_interval = interval if interval is not None else getattr(settings, "CACHE_EVICTION_INTERVAL", 60)
+    effective_interval: int = max(1, int(raw_interval) if raw_interval is not None else 60)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
 
-    if _eviction_task is None or _eviction_task.done():
-        with _eviction_lock:
-            if _eviction_task is None or _eviction_task.done():
-                _eviction_task = loop.create_task(_start_eviction_loop(interval=effective_interval))
+    with _eviction_lock:
+        if (
+            _eviction_task is None
+            or _eviction_task.done()
+            or _eviction_task.get_loop() is not loop
+        ):
+            _eviction_task = loop.create_task(_start_eviction_loop(interval=effective_interval))
 
 
 def init_cache(redis_url: str | None = None, **kwargs: Any) -> None:
@@ -98,7 +101,12 @@ async def close_cache() -> None:
         task = _eviction_task
         _eviction_task = None
 
-    if task and not task.done():
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    if task and not task.done() and current_loop is not None and task.get_loop() is current_loop:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
@@ -136,8 +144,16 @@ class BaseCache(Generic[T]):
             default_ttl: Optional default expiration limit in seconds.
         """
         self.prefix = prefix
-        self.default_ttl = default_ttl or getattr(settings, "CACHE_DEFAULT_TTL", 3600)
-        effective_maxsize = local_maxsize or getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        self.default_ttl = (
+            default_ttl
+            if default_ttl is not None
+            else getattr(settings, "CACHE_DEFAULT_TTL", 3600)
+        )
+        effective_maxsize = (
+            local_maxsize
+            if local_maxsize is not None
+            else getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        )
         self._local_cache = TTLLRUCache(maxsize=effective_maxsize)
 
     @property
@@ -212,6 +228,10 @@ class BaseCache(Generic[T]):
         """
         _ensure_eviction_task()
         effective_ttl = ttl if ttl is not None else self.default_ttl
+        if effective_ttl <= 0:
+            await self.delete(key)
+            return
+
         full_key = self._get_key(key)
         client = self.redis_client
 

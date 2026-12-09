@@ -138,7 +138,8 @@ def init_project(
     install_deps: bool = False,
     pkg_manager: str = "pip",
 ) -> None:
-    project_dir = Path(project_name.lower())
+    folder_name = project_name.lower()
+    project_dir = Path(folder_name)
     if project_dir.exists():
         console.print(f"[bold red]❌ Error:[/bold red] Directory '{project_dir}' already exists.")
         sys.exit(1)
@@ -164,7 +165,7 @@ def init_project(
     }
 
     with console.status(
-        f"[bold {ZCORE_PRIMARY}]Scaffolding ZCore project in ./{project_name}...[/bold {ZCORE_PRIMARY}]",
+        f"[bold {ZCORE_PRIMARY}]Scaffolding ZCore project in ./{folder_name}...[/bold {ZCORE_PRIMARY}]",
         spinner="dots",
     ):
         time.sleep(0.4)
@@ -187,9 +188,9 @@ def init_project(
             )
             console.print(status_msg)
 
-    print_step_footer(f"Project '{project_name}' ready!")
+    print_step_footer(f"Project '{folder_name}' ready!")
 
-    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {project_name}/[/bold {ZCORE_PRIMARY}]")
+    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {folder_name}/[/bold {ZCORE_PRIMARY}]")
     tree.add("📄 main.py [dim](FastAPI Lifespan & Kernel)[/dim]")
     tree.add("📄 .env [dim](Configured SECRET_KEY & Database URI)[/dim]")
     tree.add("📄 requirements.txt")
@@ -202,7 +203,7 @@ def init_project(
     console.print()
 
     console.print("[bold]Next steps:[/bold]")
-    console.print(f"  [dim]1.[/dim] [{ZCORE_ACCENT}]cd[/{ZCORE_ACCENT}] {project_name}")
+    console.print(f"  [dim]1.[/dim] [{ZCORE_ACCENT}]cd[/{ZCORE_ACCENT}] {folder_name}")
     if not install_deps:
         console.print(
             f"  [dim]2.[/dim] [{ZCORE_ACCENT}]pip install -r requirements.txt[/{ZCORE_ACCENT}]"
@@ -224,8 +225,9 @@ def start_app(
     selected_components: list[str] | None = None,
     templated_components: list[str] | None = None,
 ) -> None:
+    package_name = app_name.lower().replace("-", "_")
     base_dir = target_dir or Path.cwd()
-    app_dir = base_dir / app_name.lower()
+    app_dir = base_dir / package_name
 
     if app_dir.exists():
         console.print(f"[bold red]❌ Error:[/bold red] App folder '{app_dir}' already exists.")
@@ -233,8 +235,8 @@ def start_app(
 
     app_dir.mkdir(parents=True)
 
-    model_name = "".join(word.capitalize() for word in app_name.split("_"))
-    table_name = app_name.lower()
+    model_name = "".join(word.capitalize() for word in package_name.split("_"))
+    table_name = package_name
 
     context = {
         "ModelName": model_name,
@@ -265,9 +267,9 @@ def start_app(
         for filename, content in files_to_create.items():
             create_file(app_dir / filename, content)
 
-    print_step_footer(f"Modular App '{app_name}' created successfully!")
+    print_step_footer(f"Modular App '{package_name}' created successfully!")
 
-    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {app_name}/[/bold {ZCORE_PRIMARY}]")
+    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {package_name}/[/bold {ZCORE_PRIMARY}]")
     for filename in sorted(files_to_create.keys()):
         tree.add(f"📄 {filename}")
     console.print(tree)
@@ -276,7 +278,7 @@ def start_app(
     console.print(
         Panel.fit(
             f"[bold {ZCORE_TEXT}]Register this plugin in your [{ZCORE_ACCENT}]main.py[/{ZCORE_ACCENT}]:[/bold {ZCORE_TEXT}]\n\n"
-            f"[dim]from[/dim] [{ZCORE_ACCENT}]{app_name}.plugin[/{ZCORE_ACCENT}] [dim]import[/dim] [bold yellow]{model_name}Plugin[/bold yellow]\n"
+            f"[dim]from[/dim] [{ZCORE_ACCENT}]{package_name}.plugin[/{ZCORE_ACCENT}] [dim]import[/dim] [bold yellow]{model_name}Plugin[/bold yellow]\n"
             f"[{ZCORE_ACCENT}]kernel.add_plugin[/{ZCORE_ACCENT}]([bold yellow]{model_name}Plugin[/bold yellow]())",
             border_style=ZCORE_PRIMARY,
             title="[bold]Plugin Registration[/bold]",

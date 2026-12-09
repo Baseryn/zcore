@@ -28,8 +28,8 @@ class TTLLRUCache:
             maxsize: Cap on the volume of elements cached simultaneously.
                 Defaults to Settings.CACHE_LOCAL_MAXSIZE.
         """
-        raw_maxsize = maxsize or getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
-        self.maxsize: int = int(raw_maxsize) if raw_maxsize is not None else 1000
+        raw_maxsize = maxsize if maxsize is not None else getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        self.maxsize: int = max(0, int(raw_maxsize) if raw_maxsize is not None else 1000)
         self.cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._lock = threading.Lock()
         _active_caches.add(self)
@@ -62,6 +62,11 @@ class TTLLRUCache:
             ttl: Lifespan limit in seconds before the key is marked expired.
         """
         effective_ttl = ttl if ttl is not None else getattr(settings, "CACHE_DEFAULT_TTL", 3600)
+        if self.maxsize <= 0 or effective_ttl <= 0:
+            with self._lock:
+                self.cache.pop(key, None)
+            return
+
         expiry = time.time() + effective_ttl
         with self._lock:
             if key in self.cache:
