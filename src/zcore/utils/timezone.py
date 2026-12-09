@@ -18,15 +18,9 @@ logger = structlog.get_logger()
 
 
 @functools.lru_cache(maxsize=16)
-def get_app_timezone() -> Any:
-    """Retrieve and cache the active application ZoneInfo object based on settings.
-
-    Returns:
-        A timezone instance representing the application's configured timezone,
-        falling back to UTC if the configured identifier is invalid.
-    """
-    tz_name = getattr(settings, "TIMEZONE", "UTC")
-    if not tz_name or str(tz_name).upper() == "UTC":
+def _resolve_timezone(tz_name: str) -> Any:
+    """Resolve and cache a ZoneInfo object for a given IANA timezone identifier."""
+    if not tz_name or tz_name.upper() == "UTC":
         return UTC
     try:
         return zoneinfo.ZoneInfo(tz_name)
@@ -37,6 +31,22 @@ def get_app_timezone() -> Any:
             error=str(e),
         )
         return UTC
+
+
+def get_app_timezone() -> Any:
+    """Retrieve and cache the active application ZoneInfo object based on settings.
+
+    Returns:
+        A timezone instance representing the application's configured timezone,
+        falling back to UTC if the configured identifier is invalid.
+    """
+    raw_tz = getattr(settings, "TIMEZONE", "UTC")
+    tz_name = str(raw_tz).strip() if raw_tz else "UTC"
+    return _resolve_timezone(tz_name)
+
+
+get_app_timezone.cache_clear = _resolve_timezone.cache_clear  # type: ignore[attr-defined]
+get_app_timezone.cache_info = _resolve_timezone.cache_info  # type: ignore[attr-defined]
 
 
 def now() -> datetime:

@@ -77,6 +77,13 @@ class Settings(BaseSettings):
         env_file=os.getenv("ENV_FILE", ".env"), extra="ignore", case_sensitive=True
     )
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if "_env_file" not in kwargs:
+            env_file = os.getenv("ENV_FILE")
+            if env_file:
+                kwargs["_env_file"] = env_file
+        super().__init__(*args, **kwargs)
+
     DATABASE: DatabaseSettings = Field(default_factory=DatabaseSettings)
     DATABASE_URL: str = "sqlite+aiosqlite:///zcore.db"
     MAX_OVERFLOW: int = 10
@@ -180,14 +187,14 @@ def get_settings(settings_class: type[T] = Settings) -> T:  # type: ignore[assig
     Returns:
         The resolved settings instance of type `T`.
     """
-    try:
-        if not container.is_registered(settings_class):
-            raise DIException(f"Settings class {settings_class.__name__} is not initialized.")
-        return cast(T, container.resolve(settings_class))
-    except Exception:
-        settings_inst = settings_class()
-        initialize_settings(settings_inst)
-        return cast(T, settings_inst)
+    if container.is_registered(settings_class):
+        try:
+            return cast(T, container.resolve(settings_class))
+        except DIException:
+            pass
+    settings_inst = settings_class()
+    initialize_settings(settings_inst)
+    return cast(T, settings_inst)
 
 
 class SettingsProxy:

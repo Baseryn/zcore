@@ -231,13 +231,15 @@ class Zchema(BaseModel):
                     if key in properties and isinstance(properties[key], dict):
                         prune_schema(properties[key], remaining_paths, next_visited_refs)
 
+        initial_visited: frozenset[str] = frozenset()
         root_ref = json_schema.get("$ref")
         if isinstance(root_ref, str):
             root_def = resolve_ref_target(root_ref)
             if isinstance(root_def, dict):
-                prune_schema(root_def, relative_paths, frozenset({root_ref}))
+                initial_visited = frozenset({root_ref})
+                prune_schema(root_def, relative_paths, initial_visited)
 
-        prune_schema(json_schema, relative_paths)
+        prune_schema(json_schema, relative_paths, initial_visited)
         return json_schema
 
     @model_validator(mode="before")
