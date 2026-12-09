@@ -127,10 +127,10 @@ class Zchema(BaseModel):
             if rem_paths is not None:
                 val = data[key]
                 if isinstance(val, dict):
-                    data[key] = cls._prune_data(val, rem_paths)
+                    data[key] = cls._prune_data(dict(val), rem_paths)
                 elif isinstance(val, list):
                     data[key] = [
-                        cls._prune_data(item, rem_paths) if isinstance(item, dict) else item
+                        cls._prune_data(dict(item), rem_paths) if isinstance(item, dict) else item
                         for item in val
                     ]
         return data

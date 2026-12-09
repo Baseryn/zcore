@@ -6,6 +6,7 @@ via Redis PubSub, and safely unregisters listeners on connection termination sup
 """
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -219,7 +220,7 @@ class StreamManager:
                     try:
                         queue.put_nowait(data)
                     except asyncio.QueueFull:
-                        if queue in queues:
-                            queues.remove(queue)
-                if not self.users_queues.get(key):
-                    self.users_queues.pop(key, None)
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            queue.get_nowait()
+                        with contextlib.suppress(asyncio.QueueFull):
+                            queue.put_nowait(data)

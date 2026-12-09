@@ -76,6 +76,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         schema_out: Schema class representing responses.
         lookup_schema: Minimal schema class representing relational reference lookups.
         allowed_lookup_fields: Explicit whitelist of filterable/sortable fields for lookup queries.
+        lookup_use_projection: Whether `/lookup` optimizes queries with `load_only` column
+            projections derived from `lookup_schema`. Defaults to True.
         partition_keys: Optional explicit partition column keys for partitioned models.
         primary_pk: Optional explicit primary identifier column key for composite PK models.
         max_lookup_size: Maximum records threshold allowed in lookup responses.
@@ -102,6 +104,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
     schema_out: type[BaseModel] | None = None
     lookup_schema: type[BaseModel] | None = None
     allowed_lookup_fields: set[str] | None = None
+    lookup_use_projection: bool = True
     partition_keys: set[str] | list[str] | tuple[str, ...] | None = None
     primary_pk: str | None = None
     max_lookup_size: int | None = None
@@ -1406,7 +1409,9 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         )
         search_in.size = pagination.size
 
-        load_fields, loader_options = self._resolve_lookup_projections()
+        load_fields, loader_options = (
+            self._resolve_lookup_projections() if self.lookup_use_projection else (None, None)
+        )
 
         result = await service.search(
             search_in,

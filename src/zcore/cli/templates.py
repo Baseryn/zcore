@@ -30,8 +30,8 @@ app = FastAPI(
 
 kernel.setup(app)
 
-app.add_middleware(RequestLogMiddleware)
 app.add_middleware(ScopedDependencyMiddleware)
+app.add_middleware(RequestLogMiddleware)
 
 register_exception_handlers(app)
 

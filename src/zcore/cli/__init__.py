@@ -87,6 +87,9 @@ def prompt_init_interactive(project_name: str | None = None, db_driver: str | No
         ],
         style=custom_style,
     ).ask()
+    if install_deps is None:
+        print_cancelled()
+        return
 
     pkg_manager = "pip"
     if install_deps:
@@ -101,6 +104,9 @@ def prompt_init_interactive(project_name: str | None = None, db_driver: str | No
             choices=choices,
             style=custom_style,
         ).ask()
+        if not pkg_manager:
+            print_cancelled()
+            return
 
     init_project(
         project_name,
