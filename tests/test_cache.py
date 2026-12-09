@@ -12,6 +12,7 @@ import zcore.cache.base as base_module
 from zcore.cache.base import BaseCache, _ensure_eviction_task, close_cache, init_cache
 from zcore.cache.ttllru_cache import TTLLRUCache, _active_caches
 from zcore.config import settings
+from zcore.utils.helpers import json_dumps
 
 
 class SampleCachedModel(BaseModel):
@@ -361,3 +362,63 @@ async def test_ensure_eviction_task_concurrent_thread_safety(
     assert len(created_tasks) == 1
     assert base_module._eviction_task is created_tasks[0]
     await close_cache()
+
+
+@pytest.mark.anyio
+async def test_base_cache_redis_authoritative_miss_does_not_fallback_to_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = BaseCache[str](prefix="auth_miss")
+    cache._local_cache.set("auth_miss:k1", json_dumps("stale_local"), ttl=60)
+
+    mock_client = AsyncMock()
+    mock_client.get.return_value = None
+    monkeypatch.setattr(base_module, "_shared_redis_client", mock_client)
+
+    assert await cache.get("k1") is None
+    mock_client.get.assert_called_once_with("auth_miss:k1")
+
+
+@pytest.mark.anyio
+async def test_base_cache_set_clears_local_and_non_positive_ttl_deletes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = BaseCache[str](prefix="ttl_test")
+    cache._local_cache.set("ttl_test:k1", json_dumps("stale"), ttl=60)
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(base_module, "_shared_redis_client", mock_client)
+
+    await cache.set("k1", "fresh", ttl=30)
+    mock_client.set.assert_called_once_with("ttl_test:k1", json_dumps("fresh"), ex=30)
+    assert cache._local_cache.get("ttl_test:k1") is None
+
+    mock_client.reset_mock()
+    await cache.set("k1", "expired_immediately", ttl=0)
+    mock_client.set.assert_not_called()
+    mock_client.delete.assert_called_once_with("ttl_test:k1")
+
+
+def test_ttllru_zero_maxsize_and_non_positive_ttl() -> None:
+    zero_cache = TTLLRUCache(maxsize=0)
+    zero_cache.set("k", "v", ttl=60)
+    assert zero_cache.get("k") is None
+
+    normal_cache = TTLLRUCache(maxsize=5)
+    normal_cache.set("k", "v", ttl=60)
+    normal_cache.set("k", "v2", ttl=0)
+    assert normal_cache.get("k") is None
+
+
+@pytest.mark.anyio
+async def test_close_cache_clears_redis_client_on_aclose_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_redis = AsyncMock()
+    mock_redis.aclose.side_effect = RuntimeError("close failure")
+    monkeypatch.setattr(base_module, "_shared_redis_client", mock_redis)
+
+    await close_cache()
+
+    assert base_module._shared_redis_client is None
+    mock_redis.aclose.assert_called_once()

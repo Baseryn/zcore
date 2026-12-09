@@ -146,6 +146,21 @@ class Zchema(BaseModel):
         root_defs = json_schema.get("$defs")
         defs_map = root_defs if isinstance(root_defs, dict) else {}
 
+        def resolve_ref_target(ref: str) -> dict[str, Any] | None:
+            if ref.startswith("#/$defs/"):
+                def_name = ref.split("/")[-1]
+                target_def = defs_map.get(def_name)
+                if isinstance(target_def, dict):
+                    return target_def
+            if hasattr(handler, "resolve_ref_schema"):
+                try:
+                    resolved = handler.resolve_ref_schema({"$ref": ref})
+                    if isinstance(resolved, dict):
+                        return resolved
+                except Exception:
+                    return None
+            return None
+
         def prune_schema(
             schema: dict[str, Any],
             paths: set[str],
@@ -160,11 +175,10 @@ class Zchema(BaseModel):
 
             next_visited_refs = visited_refs
             ref = schema.get("$ref")
-            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            if isinstance(ref, str):
                 if ref in visited_refs:
                     return
-                def_name = ref.split("/")[-1]
-                target_def = defs_map.get(def_name)
+                target_def = resolve_ref_target(ref)
                 if isinstance(target_def, dict):
                     resolved_copy = copy.deepcopy(target_def)
                     schema.pop("$ref", None)
@@ -216,6 +230,12 @@ class Zchema(BaseModel):
                 for key, remaining_paths in nested_restrictions.items():
                     if key in properties and isinstance(properties[key], dict):
                         prune_schema(properties[key], remaining_paths, next_visited_refs)
+
+        root_ref = json_schema.get("$ref")
+        if isinstance(root_ref, str):
+            root_def = resolve_ref_target(root_ref)
+            if isinstance(root_def, dict):
+                prune_schema(root_def, relative_paths, frozenset({root_ref}))
 
         prune_schema(json_schema, relative_paths)
         return json_schema

@@ -7,11 +7,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import JSON, Column, Integer, select
+from sqlalchemy import JSON, Column, Integer, String, select
 
 from zcore.config import DatabaseSettings, settings
 from zcore.db.setup import Base, DatabaseManager
 from zcore.db.uow import UnitOfWork
+from zcore.kernel.events import EventDispatcher
 
 
 @pytest.mark.parametrize(
@@ -297,6 +298,118 @@ async def test_uow_context_manager_auto_rollback() -> None:
     session.rollback.assert_called_once()
     dispatcher.dispatch.assert_not_called()
     assert len(uow._pending_events) == 0
+
+
+@pytest.mark.anyio
+async def test_uow_nested_savepoint_rollback_preserves_outer_transaction() -> None:
+    table_name = f"uow_nested_{uuid.uuid4().hex[:6]}"
+
+    class UowNestedModel(Base):
+        __tablename__ = table_name
+        id = Column(Integer, primary_key=True, autoincrement=True)
+        label = Column(String, nullable=False)
+
+    manager = DatabaseManager()
+    manager.init_app(db_url="sqlite+aiosqlite:///:memory:")
+    async with manager._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    dispatcher = EventDispatcher()
+    dispatched: list[tuple[str, Any]] = []
+    dispatcher.subscribe("outer.ok", lambda payload: dispatched.append(("outer.ok", payload)))
+    dispatcher.subscribe("inner.fail", lambda payload: dispatched.append(("inner.fail", payload)))
+
+    async with manager.session() as session:
+        outer_uow = UnitOfWork(session, dispatcher)
+        inner_uow = UnitOfWork(session, dispatcher)
+
+        async with outer_uow:
+            session.add(UowNestedModel(label="outer_row"))
+            await session.flush()
+            outer_uow.register_event("outer.ok", {"step": 1})
+
+            with pytest.raises(RuntimeError, match="inner error"):
+                async with inner_uow:
+                    session.add(UowNestedModel(label="inner_row"))
+                    await session.flush()
+                    inner_uow.register_event("inner.fail", {"step": 2})
+                    raise RuntimeError("inner error")
+
+            assert session.info["uow_depth"] == 1
+            assert session.info["uow_managed"] is True
+
+        assert session.info["uow_depth"] == 0
+        assert session.info["uow_managed"] is False
+
+    async with manager.session() as verify_session:
+        rows = (await verify_session.execute(select(UowNestedModel))).scalars().all()
+        assert [r.label for r in rows] == ["outer_row"]
+
+    assert dispatched == [("outer.ok", {"step": 1})]
+    await manager.close()
+
+
+@pytest.mark.anyio
+async def test_uow_reentrant_same_instance_explicit_inner_rollback() -> None:
+    table_name = f"uow_reentrant_{uuid.uuid4().hex[:6]}"
+
+    class UowReentrantModel(Base):
+        __tablename__ = table_name
+        id = Column(Integer, primary_key=True, autoincrement=True)
+        label = Column(String, nullable=False)
+
+    manager = DatabaseManager()
+    manager.init_app(db_url="sqlite+aiosqlite:///:memory:")
+    async with manager._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    dispatcher = EventDispatcher()
+    dispatched: list[str] = []
+    dispatcher.subscribe("outer.done", lambda _: dispatched.append("outer.done"))
+    dispatcher.subscribe("inner.dropped", lambda _: dispatched.append("inner.dropped"))
+
+    async with manager.session() as session:
+        shared_uow = UnitOfWork(session, dispatcher)
+        async with shared_uow:
+            session.add(UowReentrantModel(label="kept"))
+            await session.flush()
+            shared_uow.register_event("outer.done", {})
+
+            async with shared_uow:
+                session.add(UowReentrantModel(label="rolled_back"))
+                await session.flush()
+                shared_uow.register_event("inner.dropped", {})
+                await shared_uow.rollback()
+
+            assert session.info["uow_depth"] == 1
+
+        assert session.info["uow_depth"] == 0
+        assert session.info["uow_managed"] is False
+
+    async with manager.session() as verify_session:
+        rows = (await verify_session.execute(select(UowReentrantModel))).scalars().all()
+        assert [r.label for r in rows] == ["kept"]
+
+    assert dispatched == ["outer.done"]
+    await manager.close()
+
+
+@pytest.mark.anyio
+async def test_uow_explicit_outer_rollback_skips_commit_on_exit() -> None:
+    session = AsyncMock()
+    session.info = {}
+    dispatcher = AsyncMock()
+    uow = UnitOfWork(session, dispatcher)
+
+    async with uow:
+        uow.register_event("should.drop", {})
+        await uow.rollback()
+
+    session.rollback.assert_called_once()
+    session.commit.assert_not_called()
+    dispatcher.dispatch.assert_not_called()
+    assert session.info["uow_depth"] == 0
+    assert session.info["uow_managed"] is False
 
 
 @pytest.mark.anyio
