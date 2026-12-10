@@ -287,6 +287,36 @@ async def test_repo_update_multi(db_session: Any) -> None:
 
 
 @pytest.mark.anyio
+async def test_repo_update_multi_partial_and_scoped_filtering(db_session: Any) -> None:
+    repo = RepoTestRepository(db_session)
+    active1 = await repo.create(RepoTestCreateSchema(name="Active_1", description="KeepDesc"))
+    inactive1 = await repo.create(RepoTestCreateSchema(name="Inactive_1", description="OtherDesc"))
+
+    RepoTestModel._scoped_mode = True
+    try:
+        updated = await repo.update_multi(
+            {
+                active1.id: RepoTestUpdateSchema(name="Active_1_Updated"),
+                inactive1.id: RepoTestUpdateSchema(name="Active_Bypass"),
+                999999: RepoTestUpdateSchema(name="Active_Missing"),
+            },
+            partial=True,
+            refresh=True,
+        )
+        assert len(updated) == 1
+        assert updated[0].id == active1.id
+        assert updated[0].name == "Active_1_Updated"
+        assert updated[0].description == "KeepDesc"
+    finally:
+        RepoTestModel._scoped_mode = False
+
+    untouched = await repo.get_by_pk(inactive1.id)
+    assert untouched is not None
+    assert untouched.name == "Inactive_1"
+    assert untouched.description == "OtherDesc"
+
+
+@pytest.mark.anyio
 async def test_repo_delete_single(db_session: Any) -> None:
     repo = RepoTestRepository(db_session)
     item = await repo.create(RepoTestCreateSchema(name="DelMe"))
@@ -327,6 +357,26 @@ async def test_repo_page_number_pagination(db_session: Any) -> None:
     assert res.meta["has_prev"] is True
     assert len(res.data) == 5
     assert res.data[0].name == "Item_09"
+
+
+@pytest.mark.anyio
+async def test_repo_get_list_combines_criterion_filters_fields_and_pagination(
+    db_session: Any,
+) -> None:
+    repo = RepoTestRepository(db_session)
+    await repo.create(RepoTestCreateSchema(name="Alpha_1", description="GrpA"))
+    await repo.create(RepoTestCreateSchema(name="Alpha_2", description="GrpA"))
+    await repo.create(RepoTestCreateSchema(name="Beta_1", description="GrpA"))
+
+    res = await repo.get_list(
+        RepoTestModel.name.startswith("Alpha"),
+        description="GrpA",
+        fields=[RepoTestModel.id, RepoTestModel.name],
+        pagination=PageNumberParams(page=1, size=1, sort_by="name", sort_order="asc"),
+    )
+    assert res.meta["total"] == 2
+    assert len(res.data) == 1
+    assert res.data[0].name == "Alpha_1"
 
 
 @pytest.mark.anyio
@@ -617,6 +667,23 @@ async def test_repo_composite_guarded_properties(db_session: Any) -> None:
 
 
 @pytest.mark.anyio
+async def test_repo_normalize_pk_value_validation_errors(db_session: Any) -> None:
+    single_repo = RepoTestRepository(db_session)
+    with pytest.raises(ValueError, match="Missing required primary key"):
+        single_repo._normalize_pk_value({"wrong_key": 1})
+    with pytest.raises(ValueError, match="requires 1 value"):
+        single_repo._normalize_pk_value((1, 2))
+
+    comp_repo = CompositeRepository(db_session)
+    with pytest.raises(ValueError, match="composite primary keys"):
+        comp_repo._normalize_pk_value(1)
+    with pytest.raises(ValueError, match="Incomplete composite primary key"):
+        comp_repo._normalize_pk_value({"id": 1})
+    with pytest.raises(ValueError, match="requires 2 values"):
+        comp_repo._normalize_pk_value((1,))
+
+
+@pytest.mark.anyio
 async def test_repo_composite_primary_key_crud(db_session: Any) -> None:
     repo = CompositeRepository(db_session)
     assert repo.is_composite_pk is True
@@ -683,6 +750,12 @@ async def test_repo_write_filters_context_restricted_fields(db_session: Any) -> 
         )
         assert single.description is None
 
+        with_server_extra = await repo.create(
+            RepoTestCreateSchema(name="ServerOverride", description="ClientAttempt"),
+            description="ServerAssigned",
+        )
+        assert with_server_extra.description == "ServerAssigned"
+
         bulk = await repo.create_multi(
             [RepoTestCreateSchema(name="RestrictedBulk", description="SecretPayload")],
             refresh=True,
@@ -703,12 +776,21 @@ async def test_repo_write_filters_context_restricted_fields(db_session: Any) -> 
         assert updated_single.name == "NewName"
         assert updated_single.description == "OriginalKeep"
 
+        updated_with_extra = await repo.update(
+            unrestricted.id,
+            RepoTestUpdateSchema(name="ExtraName", description="InjectedSecret"),
+            partial=False,
+            description="ServerUpdated",
+        )
+        assert updated_with_extra is not None
+        assert updated_with_extra.description == "ServerUpdated"
+
         updated_bulk = await repo.update_multi(
             {unrestricted.id: RepoTestUpdateSchema(name="BulkName", description="InjectedSecret")},
             partial=False,
         )
         assert updated_bulk[0].name == "BulkName"
-        assert updated_bulk[0].description == "OriginalKeep"
+        assert updated_bulk[0].description == "ServerUpdated"
 
 
 @pytest.mark.anyio
@@ -785,3 +867,10 @@ async def test_repo_soft_delete_multi_and_restore_multi_sync_identity_map(db_ses
     assert all(not obj.is_deleted for obj in restored)
     assert item1.is_deleted is False
     assert item2.is_deleted is False
+
+    hard_deleted = await repo.delete(item1.id, force=False)
+    assert hard_deleted is not None and hard_deleted.is_deleted is True
+    assert await repo.get_by_pk(item1.id, include_deleted=True) is not None
+    purged = await repo.delete(item1.id, force=True)
+    assert purged is not None
+    assert await repo.get_by_pk(item1.id, include_deleted=True) is None

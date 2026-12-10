@@ -2,6 +2,7 @@ import uuid as uuid_pkg
 from collections.abc import AsyncGenerator, Generator
 from datetime import datetime
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
@@ -9,6 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Uuid
 from sqlalchemy.orm import relationship
 
+from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.search import FilterItem, SearchEngine, SearchRequest, SortItem
 from zcore.db.setup import Base
@@ -182,15 +184,38 @@ async def test_search_is_null_and_is_not_null(db_session: Any, seed_data: None) 
     res_null = await db_session.execute(engine.build_base_query(req_null))
     assert {p.id for p in res_null.scalars().all()} == {2}
 
+    req_null_default = SearchRequest(filters=[FilterItem(field="bio", op="is_null", value=None)])
+    res_null_default = await db_session.execute(engine.build_base_query(req_null_default))
+    assert {p.id for p in res_null_default.scalars().all()} == {2}
+
     req_not_null = SearchRequest(filters=[FilterItem(field="bio", op="is_not_null", value=True)])
     res_not_null = await db_session.execute(engine.build_base_query(req_not_null))
     assert {p.id for p in res_not_null.scalars().all()} == {1, 3}
+
+    req_not_null_false = SearchRequest(
+        filters=[FilterItem(field="bio", op="is_not_null", value=False)]
+    )
+    res_not_null_false = await db_session.execute(engine.build_base_query(req_not_null_false))
+    assert {p.id for p in res_not_null_false.scalars().all()} == {2}
 
     req_not_null_explicit = SearchRequest(
         filters=[FilterItem(field="bio", op="is_null", value=False)]
     )
     res_not_null_explicit = await db_session.execute(engine.build_base_query(req_not_null_explicit))
     assert {p.id for p in res_not_null_explicit.scalars().all()} == {1, 3}
+
+
+@pytest.mark.anyio
+async def test_search_empty_in_and_not_in_lists(db_session: Any, seed_data: None) -> None:
+    engine = SearchEngine(SearchUser)
+
+    req_empty_in = SearchRequest(filters=[FilterItem(field="id", op="in", value=[])])
+    res_empty_in = await db_session.execute(engine.build_base_query(req_empty_in))
+    assert list(res_empty_in.scalars().all()) == []
+
+    req_empty_not_in = SearchRequest(filters=[FilterItem(field="id", op="not_in", value=[])])
+    res_empty_not_in = await db_session.execute(engine.build_base_query(req_empty_not_in))
+    assert {u.id for u in res_empty_not_in.scalars().all()} == {1, 2, 3}
 
 
 @pytest.mark.anyio
@@ -448,6 +473,26 @@ def test_search_nested_restricted_field() -> None:
     assert "restricted" in str(exc_info.value).lower()
 
 
+def test_search_restricted_mid_path_relationship_blocks_filter_and_include() -> None:
+    engine = SearchEngine(SearchComment)
+
+    with ctx.scope(restricted_fields={"post.profile"}):
+        with pytest.raises(ForbiddenError):
+            engine.build_base_query(
+                SearchRequest(filters=[FilterItem(field="post.profile.bio", op="eq", value="x")])
+            )
+        with pytest.raises(ForbiddenError):
+            engine.build_base_query(SearchRequest(include=["post.profile.user"]))
+
+    with ctx.scope(restricted_fields={"SearchPost.profile"}):
+        with pytest.raises(ForbiddenError):
+            engine.build_base_query(
+                SearchRequest(filters=[FilterItem(field="post.profile.bio", op="eq", value="x")])
+            )
+        with pytest.raises(ForbiddenError):
+            engine.build_base_query(SearchRequest(include=["post.profile"]))
+
+
 def test_search_restricted_relationship_path() -> None:
     ctx.restricted_fields = {"SearchComment.post", "post"}
     engine = SearchEngine(SearchComment)
@@ -473,6 +518,26 @@ async def test_search_pagination_build_query(db_session: Any, seed_data: None) -
     res = await db_session.execute(query)
     items = list(res.scalars().all())
     assert len(items) == 1
+
+
+@pytest.mark.anyio
+async def test_search_build_query_enforces_max_and_default_page_sizes(
+    db_session: Any, seed_data: None
+) -> None:
+    engine = SearchEngine(SearchUser)
+    with (
+        patch.object(settings, "PAGINATION_MAX_SIZE", 2),
+        patch.object(settings, "PAGINATION_DEFAULT_SIZE", 1),
+    ):
+        max_capped_res = await db_session.execute(
+            engine.build_query(SearchRequest(size=9999, page=1))
+        )
+        assert len(list(max_capped_res.scalars().all())) == 2
+
+        default_res = await db_session.execute(
+            engine.build_query(SearchRequest(size=None, page=1))
+        )
+        assert len(list(default_res.scalars().all())) == 1
 
 
 @pytest.mark.anyio
@@ -658,6 +723,26 @@ def test_search_composite_tuple_filter_validation_errors() -> None:
     with pytest.raises(ValidationError, match="not supported for composite 'fields'"):
         engine.build_base_query(
             SearchRequest(filters=[FilterItem(fields=["id", "username"], op="gt", value=[1, "a"])])
+        )
+
+    with pytest.raises(ValidationError, match="missing required fields"):
+        engine.build_base_query(
+            SearchRequest(filters=[FilterItem(fields=["id", "username"], op="eq", value={"id": 1})])
+        )
+
+    with pytest.raises(ValidationError, match="requires 2 values"):
+        engine.build_base_query(
+            SearchRequest(filters=[FilterItem(fields=["id", "username"], op="eq", value=[1])])
+        )
+
+    with pytest.raises(ValidationError, match="must be a list, tuple, or dict"):
+        engine.build_base_query(
+            SearchRequest(filters=[FilterItem(fields=["id", "username"], op="eq", value="scalar")])
+        )
+
+    with pytest.raises(ValidationError, match="requires a list of tuples/mappings"):
+        engine.build_base_query(
+            SearchRequest(filters=[FilterItem(fields=["id", "username"], op="in", value="scalar")])
         )
 
     with pytest.raises(ForbiddenError):

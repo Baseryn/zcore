@@ -3,12 +3,13 @@ import datetime
 import json
 import uuid
 from collections.abc import AsyncGenerator
+from decimal import Decimal
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import UUID, Boolean, Column, DateTime, Integer, String, select
+from sqlalchemy import UUID, Boolean, Column, DateTime, ForeignKey, Integer, Numeric, String, select
 
 from zcore.config import settings
 from zcore.context.context import ctx
@@ -53,6 +54,26 @@ class NullableScopedCursorModel(Base):
     @classmethod
     def scope_query(cls, query: Any) -> Any:
         return query.where(cls.is_active.is_(True))
+
+
+class DecimalMultiOrderModel(Base):
+    __tablename__ = f"decimal_multi_order_{uuid.uuid4().hex[:6]}"
+    id = Column(Integer, primary_key=True)
+    price = Column(Numeric(10, 2), nullable=False)
+    name = Column(String, nullable=False)
+
+
+class JoinParentModel(Base):
+    __tablename__ = f"join_parent_{uuid.uuid4().hex[:6]}"
+    id = Column(Integer, primary_key=True)
+    rank = Column(Integer, nullable=False)
+
+
+class JoinChildModel(Base):
+    __tablename__ = f"join_child_{uuid.uuid4().hex[:6]}"
+    id = Column(Integer, primary_key=True)
+    parent_id = Column(Integer, ForeignKey(f"{JoinParentModel.__tablename__}.id"), nullable=False)
+    title = Column(String, nullable=False)
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -122,6 +143,30 @@ async def test_page_number_pagination_sorting(db_session: Any) -> None:
     )
     assert result_desc.data[0].name == "Item C"
     assert result_desc.data[2].name == "Item A"
+
+
+@pytest.mark.anyio
+async def test_page_number_pagination_preserves_joined_table_order_by(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            JoinParentModel(id=1, rank=10),
+            JoinParentModel(id=2, rank=20),
+            JoinChildModel(id=101, parent_id=1, title="Low Rank"),
+            JoinChildModel(id=102, parent_id=2, title="High Rank"),
+            JoinChildModel(id=103, parent_id=2, title="High Rank 2"),
+        ]
+    )
+    await db_session.flush()
+
+    query = (
+        select(JoinChildModel)
+        .join(JoinParentModel, JoinChildModel.parent_id == JoinParentModel.id)
+        .order_by(JoinParentModel.rank.desc())
+    )
+    result = await PageNumberPagination().paginate(
+        db_session, query, PageNumberParams(page=1, size=10), JoinChildModel
+    )
+    assert [c.id for c in result.data] == [102, 103, 101]
 
 
 @pytest.mark.anyio
@@ -251,7 +296,7 @@ async def test_cursor_pagination_empty_db(db_session: Any) -> None:
 
 
 @pytest.mark.anyio
-async def test_cursor_pagination_invalid_field(db_session: Any) -> None:
+async def test_cursor_pagination_invalid_field_and_order(db_session: Any) -> None:
     paginator = CursorPagination(cursor_field="unreal_field")
     params = CursorParams(size=5)
     with pytest.raises(ValidationError) as exc_info:
@@ -259,6 +304,38 @@ async def test_cursor_pagination_invalid_field(db_session: Any) -> None:
             db_session, select(PaginationTestModel), params, PaginationTestModel
         )
     assert "Invalid cursor field: 'unreal_field'" in str(exc_info.value)
+
+    valid_paginator = CursorPagination(cursor_field="id")
+    with pytest.raises(ValidationError, match="Invalid cursor order"):
+        await valid_paginator.paginate(
+            db_session,
+            select(PaginationTestModel),
+            CursorParams(size=5, order="sideways"),
+            PaginationTestModel,
+        )
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_legacy_id_payload(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            PaginationTestModel(id=i, name=f"Item {i}", created_at=datetime.datetime.now())
+            for i in range(1, 5)
+        ]
+    )
+    await db_session.flush()
+
+    legacy_token = (
+        base64.urlsafe_b64encode(json.dumps({"value": 2, "id": 2}).encode()).decode().rstrip("=")
+    )
+    paginator = CursorPagination(cursor_field="id", order="asc")
+    page = await paginator.paginate(
+        db_session,
+        select(PaginationTestModel),
+        CursorParams(size=10, cursor=legacy_token),
+        PaginationTestModel,
+    )
+    assert [r.id for r in page.data] == [3, 4]
 
 
 @pytest.mark.anyio
@@ -377,6 +454,41 @@ async def test_cursor_pagination_string_field(db_session: Any) -> None:
     assert len(page2.data) == 2
     assert page2.data[0].name == "Banana"
     assert page2.data[1].name == "Cherry"
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_decimal_and_three_column_ordering(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            DecimalMultiOrderModel(id=1, price=Decimal("20.00"), name="B"),
+            DecimalMultiOrderModel(id=2, price=Decimal("10.50"), name="A"),
+            DecimalMultiOrderModel(id=3, price=Decimal("10.50"), name="B"),
+            DecimalMultiOrderModel(id=4, price=Decimal("10.50"), name="C"),
+        ]
+    )
+    await db_session.flush()
+
+    ordered_query = select(DecimalMultiOrderModel).order_by(
+        DecimalMultiOrderModel.price.desc(),
+        DecimalMultiOrderModel.name.asc(),
+        DecimalMultiOrderModel.id.asc(),
+    )
+    paginator = CursorPagination(cursor_field=None, order="asc")
+
+    page1 = await paginator.paginate(
+        db_session, ordered_query, CursorParams(size=2), DecimalMultiOrderModel
+    )
+    assert [r.id for r in page1.data] == [1, 2]
+    assert page1.meta["has_more"] is True
+
+    page2 = await paginator.paginate(
+        db_session,
+        ordered_query,
+        CursorParams(size=2, cursor=page1.meta["next_cursor"]),
+        DecimalMultiOrderModel,
+    )
+    assert [r.id for r in page2.data] == [3, 4]
+    assert page2.meta["has_more"] is False
 
 
 @pytest.mark.parametrize(
@@ -634,3 +746,55 @@ async def test_cursor_pagination_nullable_column_nulls_last(db_session: Any) -> 
     )
     assert [r.id for r in page2.data] == [2]
     assert page2.meta["has_more"] is False
+
+
+@pytest.mark.anyio
+async def test_cursor_pagination_mysql_dialect_null_ordering(db_session: Any) -> None:
+    db_session.add_all(
+        [
+            NullableScopedCursorModel(id=1, priority=10, secret_rank=1, is_active=True),
+            NullableScopedCursorModel(id=2, priority=None, secret_rank=1, is_active=True),
+            NullableScopedCursorModel(id=3, priority=20, secret_rank=1, is_active=True),
+            NullableScopedCursorModel(id=4, priority=None, secret_rank=1, is_active=True),
+        ]
+    )
+    await db_session.flush()
+
+    with patch.object(CursorPagination, "_get_dialect_name", return_value="mysql"):
+        asc_paginator = CursorPagination(cursor_field="priority", order="asc")
+        asc_p1 = await asc_paginator.paginate(
+            db_session,
+            select(NullableScopedCursorModel),
+            CursorParams(size=2),
+            NullableScopedCursorModel,
+        )
+        assert [r.id for r in asc_p1.data] == [2, 4]
+        assert asc_p1.meta["has_more"] is True
+
+        asc_p2 = await asc_paginator.paginate(
+            db_session,
+            select(NullableScopedCursorModel),
+            CursorParams(size=2, cursor=asc_p1.meta["next_cursor"]),
+            NullableScopedCursorModel,
+        )
+        assert [r.id for r in asc_p2.data] == [1, 3]
+        assert asc_p2.meta["has_more"] is False
+
+        desc_paginator = CursorPagination(cursor_field="priority", order="desc")
+        desc_p1 = await desc_paginator.paginate(
+            db_session,
+            select(NullableScopedCursorModel),
+            CursorParams(size=2),
+            NullableScopedCursorModel,
+        )
+        assert [r.id for r in desc_p1.data] == [3, 1]
+        assert desc_p1.meta["has_more"] is True
+
+        desc_p2 = await desc_paginator.paginate(
+            db_session,
+            select(NullableScopedCursorModel),
+            CursorParams(size=2, cursor=desc_p1.meta["next_cursor"]),
+            NullableScopedCursorModel,
+        )
+        assert [r.id for r in desc_p2.data] == [4, 2]
+        assert desc_p2.meta["has_more"] is False

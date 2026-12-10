@@ -5,12 +5,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import BaseModel
-from sqlalchemy import Column, Integer, String
+from sqlalchemy import Column, Integer, String, select
 
 from zcore.db.pagination import PaginatedResult
+from zcore.db.repository import BaseRepository
 from zcore.db.search import SearchRequest
-from zcore.db.setup import Base
+from zcore.db.setup import Base, DatabaseManager
+from zcore.db.uow import UnitOfWork
 from zcore.exceptions.base import EntityNotFound
+from zcore.kernel.events import EventDispatcher
 from zcore.service.base import BaseService
 
 
@@ -539,3 +542,213 @@ async def test_service_post_create_error_rollback() -> None:
 
     mock_db.commit.assert_not_called()
     mock_db.rollback.assert_called_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "hook_name",
+    [
+        "pre_update",
+        "post_update",
+        "pre_delete",
+        "post_delete",
+        "pre_restore",
+        "post_restore",
+        "post_create_multi",
+        "post_update_multi",
+        "post_delete_multi",
+        "post_restore_multi",
+    ],
+)
+async def test_service_all_write_hooks_rollback_when_unmanaged(hook_name: str) -> None:
+    mock_db = AsyncMock()
+    mock_db.info = {"uow_managed": False}
+    mock_repo = AsyncMock()
+    mock_repo.db = mock_db
+    mock_repo._supports_soft_delete = MagicMock(return_value=True)
+
+    record = ServiceTestModel(id=1, name="Target")
+    mock_repo.get_by_pk.return_value = record
+    mock_repo.update.return_value = record
+    mock_repo.delete.return_value = record
+    mock_repo.restore.return_value = record
+    mock_repo.create_multi.return_value = [record]
+    mock_repo.update_multi.return_value = [record]
+    mock_repo.delete_multi.return_value = [record]
+    mock_repo.restore_multi.return_value = [record]
+
+    class FailingHookService(HookTrackingService):
+        async def pre_update(self, target: Any, schema: Any, partial: bool) -> None:
+            if hook_name == "pre_update":
+                raise RuntimeError("boom")
+            return await super().pre_update(target, schema, partial)
+
+        async def post_update(self, model: ServiceTestModel) -> None:
+            if hook_name == "post_update":
+                raise RuntimeError("boom")
+            await super().post_update(model)
+
+        async def pre_delete(self, target: Any, force: bool = False) -> None:
+            if hook_name == "pre_delete":
+                raise RuntimeError("boom")
+            await super().pre_delete(target, force)
+
+        async def post_delete(self, model: ServiceTestModel, force: bool = False) -> None:
+            if hook_name == "post_delete":
+                raise RuntimeError("boom")
+            await super().post_delete(model, force)
+
+        async def pre_restore(self, id: Any) -> None:
+            if hook_name == "pre_restore":
+                raise RuntimeError("boom")
+            await super().pre_restore(id)
+
+        async def post_restore(self, model: ServiceTestModel) -> None:
+            if hook_name == "post_restore":
+                raise RuntimeError("boom")
+            await super().post_restore(model)
+
+        async def post_create_multi(self, models: Sequence[ServiceTestModel]) -> None:
+            if hook_name == "post_create_multi":
+                raise RuntimeError("boom")
+            await super().post_create_multi(models)
+
+        async def post_update_multi(self, models: Sequence[ServiceTestModel]) -> None:
+            if hook_name == "post_update_multi":
+                raise RuntimeError("boom")
+            await super().post_update_multi(models)
+
+        async def post_delete_multi(
+            self, models: Sequence[ServiceTestModel], force: bool = False
+        ) -> None:
+            if hook_name == "post_delete_multi":
+                raise RuntimeError("boom")
+            await super().post_delete_multi(models, force)
+
+        async def post_restore_multi(self, models: Sequence[ServiceTestModel]) -> None:
+            if hook_name == "post_restore_multi":
+                raise RuntimeError("boom")
+            await super().post_restore_multi(models)
+
+    service = FailingHookService(ServiceTestModel, mock_repo)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        if hook_name in ("pre_update", "post_update"):
+            await service.update(1, ServiceTestUpdateSchema(name="X"))
+        elif hook_name in ("pre_delete", "post_delete"):
+            await service.delete(1)
+        elif hook_name in ("pre_restore", "post_restore"):
+            await service.restore(1)
+        elif hook_name == "post_create_multi":
+            await service.create_multi([ServiceTestCreateSchema(name="X")])
+        elif hook_name == "post_update_multi":
+            await service.update_multi({1: ServiceTestUpdateSchema(name="X")})
+        elif hook_name == "post_delete_multi":
+            await service.delete_multi([1])
+        elif hook_name == "post_restore_multi":
+            await service.restore_multi([1])
+
+    mock_db.commit.assert_not_called()
+    mock_db.rollback.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_service_skips_rollback_when_uow_managed() -> None:
+    mock_db = AsyncMock()
+    mock_db.info = {"uow_managed": True}
+    mock_repo = AsyncMock()
+    mock_repo.db = mock_db
+
+    record = ServiceTestModel(id=1, name="Target")
+    mock_repo.create.return_value = record
+
+    class ErrorService(HookTrackingService):
+        async def post_create(self, model: ServiceTestModel) -> None:
+            raise RuntimeError("managed error")
+
+    service = ErrorService(ServiceTestModel, mock_repo)
+    with pytest.raises(RuntimeError, match="managed error"):
+        await service.create(ServiceTestCreateSchema(name="Fresh"))
+
+    mock_db.commit.assert_not_called()
+    mock_db.rollback.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_service_auto_resolve_target_disabled() -> None:
+    mock_db = AsyncMock()
+    mock_db.info = {"uow_managed": True}
+    mock_repo = AsyncMock()
+    mock_repo.db = mock_db
+    record = ServiceTestModel(id=42, name="Direct")
+    mock_repo.get_by_pk.return_value = record
+    mock_repo.update.return_value = record
+
+    seen_pre_targets: list[Any] = []
+
+    class NoAutoResolveService(BaseService[ServiceTestModel]):
+        auto_resolve_target = False
+
+        async def pre_update(self, target: Any, schema: BaseModel, partial: bool) -> None:
+            seen_pre_targets.append(target)
+
+    service = NoAutoResolveService(ServiceTestModel, mock_repo)
+    await service.update(42, ServiceTestUpdateSchema(name="Updated"))
+
+    assert seen_pre_targets == [42]
+    mock_repo.get_by_pk.assert_called_once_with(42, include_deleted=False)
+
+
+@pytest.mark.anyio
+async def test_service_real_uow_multi_service_atomic_rollback() -> None:
+    table_a = f"svc_uow_a_{uuid.uuid4().hex[:6]}"
+    table_b = f"svc_uow_b_{uuid.uuid4().hex[:6]}"
+
+    class SvcUowAccount(Base):
+        __tablename__ = table_a
+        id = Column(Integer, primary_key=True, autoincrement=True)
+        name = Column(String, nullable=False)
+
+    class SvcUowAudit(Base):
+        __tablename__ = table_b
+        id = Column(Integer, primary_key=True, autoincrement=True)
+        action = Column(String, nullable=False)
+
+    class AccountSchema(BaseModel):
+        name: str
+
+    class AuditSchema(BaseModel):
+        action: str
+
+    manager = DatabaseManager()
+    manager.init_app(db_url="sqlite+aiosqlite:///:memory:")
+    async with manager._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    dispatcher = EventDispatcher()
+    dispatched: list[str] = []
+    dispatcher.subscribe("account.created", lambda payload: dispatched.append("account.created"))
+
+    class FailingAuditService(BaseService[SvcUowAudit]):
+        async def post_create(self, model: SvcUowAudit) -> None:
+            raise RuntimeError("audit failure")
+
+    try:
+        async with manager.session() as session:
+            svc_a = BaseService(SvcUowAccount, BaseRepository(SvcUowAccount, session))
+            svc_b = FailingAuditService(SvcUowAudit, BaseRepository(SvcUowAudit, session))
+
+            with pytest.raises(RuntimeError, match="audit failure"):
+                async with UnitOfWork(session, dispatcher) as uow:
+                    await svc_a.create(AccountSchema(name="Alice"))
+                    uow.register_event("account.created", {"name": "Alice"})
+                    await svc_b.create(AuditSchema(action="create_account"))
+
+        async with manager.session() as verify_session:
+            accounts = (await verify_session.execute(select(SvcUowAccount))).scalars().all()
+            audits = (await verify_session.execute(select(SvcUowAudit))).scalars().all()
+            assert accounts == []
+            assert audits == []
+            assert dispatched == []
+    finally:
+        await manager.close()
