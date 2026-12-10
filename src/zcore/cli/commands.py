@@ -349,13 +349,11 @@ def _format_env_line(field_name: str, field_info: Any) -> str:
         return f"{field_name}={default_val}"
 
     if isinstance(default_val, (list, dict, tuple, set)):
-        serializable = (
-            list(default_val) if isinstance(default_val, (tuple, set)) else default_val
-        )
+        serializable = list(default_val) if isinstance(default_val, (tuple, set)) else default_val
         return f"{field_name}={json.dumps(serializable)}"
 
     if isinstance(default_val, str):
-        if not default_val or any(ch.isspace() or ch in ('#', '"', "'", "=") for ch in default_val):
+        if not default_val or any(ch.isspace() or ch in ("#", '"', "'", "=") for ch in default_val):
             return f"{field_name}={json.dumps(default_val)}"
         return f"{field_name}={default_val}"
 

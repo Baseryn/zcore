@@ -28,7 +28,9 @@ class TTLLRUCache:
             maxsize: Cap on the volume of elements cached simultaneously.
                 Defaults to Settings.CACHE_LOCAL_MAXSIZE.
         """
-        raw_maxsize = maxsize if maxsize is not None else getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        raw_maxsize = (
+            maxsize if maxsize is not None else getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        )
         self.maxsize: int = max(0, int(raw_maxsize) if raw_maxsize is not None else 1000)
         self.cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._lock = threading.Lock()

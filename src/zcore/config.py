@@ -203,7 +203,7 @@ class SettingsProxy:
     __slots__ = ()
 
     @property
-    def __dict__(self) -> dict[str, Any]:
+    def __dict__(self) -> dict[str, Any]:  # type: ignore[override]
         return get_settings().__dict__
 
     def __dir__(self) -> list[str]:

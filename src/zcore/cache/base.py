@@ -40,7 +40,9 @@ def _ensure_eviction_task(interval: int | None = None) -> None:
         interval: Rest period duration in seconds between garbage collection sweeps.
     """
     global _eviction_task
-    raw_interval = interval if interval is not None else getattr(settings, "CACHE_EVICTION_INTERVAL", 60)
+    raw_interval = (
+        interval if interval is not None else getattr(settings, "CACHE_EVICTION_INTERVAL", 60)
+    )
     effective_interval: int = max(1, int(raw_interval) if raw_interval is not None else 60)
     try:
         loop = asyncio.get_running_loop()
@@ -48,11 +50,7 @@ def _ensure_eviction_task(interval: int | None = None) -> None:
         return
 
     with _eviction_lock:
-        if (
-            _eviction_task is None
-            or _eviction_task.done()
-            or _eviction_task.get_loop() is not loop
-        ):
+        if _eviction_task is None or _eviction_task.done() or _eviction_task.get_loop() is not loop:
             _eviction_task = loop.create_task(_start_eviction_loop(interval=effective_interval))
 
 
@@ -146,9 +144,7 @@ class BaseCache(Generic[T]):
         """
         self.prefix = prefix
         self.default_ttl = (
-            default_ttl
-            if default_ttl is not None
-            else getattr(settings, "CACHE_DEFAULT_TTL", 3600)
+            default_ttl if default_ttl is not None else getattr(settings, "CACHE_DEFAULT_TTL", 3600)
         )
         effective_maxsize = (
             local_maxsize
