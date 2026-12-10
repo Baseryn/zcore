@@ -469,20 +469,17 @@ class SearchEngine:
                 raw_row = self._extract_tuple_row(entry, fields)
                 coerced_tuples.append(
                     tuple(
-                        self._coerce_value(col, val)
-                        for col, val in zip(cols, raw_row, strict=True)
+                        self._coerce_value(col, val) for col, val in zip(cols, raw_row, strict=True)
                     )
                 )
 
-            expr = tuple_(*cols).in_(coerced_tuples)
-            return not_(expr) if op == "not_in" else expr
+            tuple_in_expr = tuple_(*cols).in_(coerced_tuples)
+            return not_(tuple_in_expr) if op == "not_in" else tuple_in_expr
 
         raw_row = self._extract_tuple_row(value, fields)
-        coerced_row = [
-            self._coerce_value(col, val) for col, val in zip(cols, raw_row, strict=True)
-        ]
-        expr = and_(*[col == val for col, val in zip(cols, coerced_row, strict=True)])
-        return not_(expr) if op == "ne" else expr
+        coerced_row = [self._coerce_value(col, val) for col, val in zip(cols, raw_row, strict=True)]
+        eq_expr = and_(*[col == val for col, val in zip(cols, coerced_row, strict=True)])
+        return not_(eq_expr) if op == "ne" else eq_expr
 
     def _get_operator_expression(self, f: FilterItem) -> Any:
         """Translate a single filter block or logical group into a SQLAlchemy comparison expression.
@@ -508,11 +505,13 @@ class SearchEngine:
                     return None
                 return not_(and_(*sub_exprs))
             if f.fields:
-                expr = self._build_tuple_expression(f.fields, "eq", f.value)
-                return not_(expr)
+                not_tuple_expr = self._build_tuple_expression(f.fields, "eq", f.value)
+                return not_(not_tuple_expr)
             if f.field:
-                expr = self._build_expression_for_field(self.model, f.field, "eq", f.value)
-                return not_(expr) if expr is not None else None
+                not_field_expr = self._build_expression_for_field(
+                    self.model, f.field, "eq", f.value
+                )
+                return not_(not_field_expr) if not_field_expr is not None else None
 
         if f.fields:
             return self._build_tuple_expression(f.fields, f.op, f.value)
@@ -622,20 +621,20 @@ class SearchEngine:
 
             if base_op in ("like", "not_like"):
                 pattern = f"%{escaped_value}%"
-                expr = target_col.like(pattern, escape="\\")
+                like_expr = target_col.like(pattern, escape="\\")
             elif base_op in ("ilike", "contains"):
                 pattern = f"%{escaped_value}%"
-                expr = target_col.ilike(pattern, escape="\\")
+                like_expr = target_col.ilike(pattern, escape="\\")
             elif base_op == "startswith":
                 pattern = f"{escaped_value}%"
-                expr = target_col.ilike(pattern, escape="\\")
+                like_expr = target_col.ilike(pattern, escape="\\")
             elif base_op == "endswith":
                 pattern = f"%{escaped_value}"
-                expr = target_col.ilike(pattern, escape="\\")
+                like_expr = target_col.ilike(pattern, escape="\\")
             else:
-                expr = target_col.ilike(f"%{escaped_value}%", escape="\\")
+                like_expr = target_col.ilike(f"%{escaped_value}%", escape="\\")
 
-            return not_(expr) if is_negated else expr
+            return not_(like_expr) if is_negated else like_expr
 
         if op in ("between", "not_between"):
             if not isinstance(value, (list, tuple)) or len(value) != 2:
@@ -645,15 +644,15 @@ class SearchEngine:
                 )
             lower = self._coerce_value(col, value[0])
             upper = self._coerce_value(col, value[1])
-            expr = col.between(lower, upper)
-            return not_(expr) if op == "not_between" else expr
+            between_expr = col.between(lower, upper)
+            return not_(between_expr) if op == "not_between" else between_expr
 
         if op in ("in", "not_in"):
             if not isinstance(value, (list, tuple, set)):
                 value = [value]
             coerced_list = [self._coerce_value(col, v) for v in value]
-            expr = col.in_(coerced_list)
-            return not_(expr) if op == "not_in" else expr
+            in_expr = col.in_(coerced_list)
+            return not_(in_expr) if op == "not_in" else in_expr
 
         coerced_value = self._coerce_value(col, value)
 

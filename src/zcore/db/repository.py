@@ -697,9 +697,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             if not pk_rows:
                 return []
             target_pks = list(
-                dict.fromkeys(
-                    row[0] if not self.is_composite_pk else tuple(row) for row in pk_rows
-                )
+                dict.fromkeys(row[0] if not self.is_composite_pk else tuple(row) for row in pk_rows)
             )
             effective_condition = self._build_ids_condition(target_pks)
         else:
@@ -819,11 +817,7 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         stmt = update(self.model).where(target_condition).values(deleted_at=None)
         await self.db.execute(stmt)
         await self.db.flush()
-        query = (
-            select(self.model)
-            .where(target_condition)
-            .execution_options(populate_existing=True)
-        )
+        query = select(self.model).where(target_condition).execution_options(populate_existing=True)
         res = await self.db.execute(query)
         return list(res.scalars().all())
 

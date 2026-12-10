@@ -125,7 +125,7 @@ def is_field_restricted(
         try:
             mapper = inspect(model)
             model_attrs_lower = {k.lower() for k in get_valid_column_keys(mapper)} | {
-                rel.lower() for rel in mapper.relationships.keys()
+                rel.lower() for rel in mapper.relationships
             }
         except Exception:
             pass

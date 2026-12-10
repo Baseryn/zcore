@@ -187,13 +187,15 @@ class PageNumberPagination(BasePagination[T]):
         """
         page = params.page
         default_size = self.default_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = (
+        raw_max = (
             getattr(params, "_max_size", None)
             or self.max_size
             or getattr(settings, "PAGINATION_MAX_SIZE", 100)
         )
+        max_size: int = int(raw_max) if raw_max is not None else 100
         raw_size = params.size if params.size is not None else default_size
-        size: int = min(max(int(raw_size), 1), int(max_size))
+        size_val: int = int(raw_size) if raw_size is not None else 20
+        size: int = min(max(size_val, 1), max_size)
         offset = (page - 1) * size
 
         mapper = inspect(model)
@@ -238,9 +240,7 @@ class PageNumberPagination(BasePagination[T]):
                     existing_keys.add(elem_key)
 
             tie_breakers = [
-                getattr(model, pk_key).asc()
-                for pk_key in pk_keys
-                if pk_key not in existing_keys
+                getattr(model, pk_key).asc() for pk_key in pk_keys if pk_key not in existing_keys
             ]
             if tie_breakers:
                 query = query.order_by(*tie_breakers)
@@ -316,8 +316,8 @@ class CursorPagination(BasePagination[T]):
             bind = session.get_bind()
             return str(getattr(getattr(bind, "dialect", None), "name", "")).lower()
         except Exception:
-            bind = getattr(session, "bind", None)
-            return str(getattr(getattr(bind, "dialect", None), "name", "")).lower()
+            fallback_bind = getattr(session, "bind", None)
+            return str(getattr(getattr(fallback_bind, "dialect", None), "name", "")).lower()
 
     @staticmethod
     def _serialize_cursor_value(value: Any) -> Any:
@@ -330,7 +330,9 @@ class CursorPagination(BasePagination[T]):
             A JSON-serializable primitive representation of the value.
         """
         if isinstance(value, datetime):
-            normalized = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+            normalized = (
+                value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+            )
             return normalized.isoformat()
         if isinstance(value, date):
             return value.isoformat()
@@ -460,13 +462,15 @@ class CursorPagination(BasePagination[T]):
                 for the target database model.
         """
         default_size = self.default_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = (
+        raw_max = (
             getattr(params, "_max_size", None)
             or self.max_size
             or getattr(settings, "PAGINATION_MAX_SIZE", 100)
         )
+        max_size: int = int(raw_max) if raw_max is not None else 100
         raw_size = params.size if params.size is not None else default_size
-        size: int = min(max(int(raw_size), 1), int(max_size))
+        size_val: int = int(raw_size) if raw_size is not None else 20
+        size: int = min(max(size_val, 1), max_size)
         cursor_data = self._decode_cursor(params.cursor) if params.cursor else None
 
         mapper = inspect(model)
@@ -588,9 +592,7 @@ class CursorPagination(BasePagination[T]):
                 col_attr for col_attr, _ in keyset_specs if col_attr.key in redacted_keys
             ]
             if missing_restricted_cols:
-                pk_cond = and_(
-                    *[getattr(model, pk_k) == coerced_pk_map[pk_k] for pk_k in pk_keys]
-                )
+                pk_cond = and_(*[getattr(model, pk_k) == coerced_pk_map[pk_k] for pk_k in pk_keys])
                 lookup_query = select(*missing_restricted_cols).where(pk_cond)
                 scoper = getattr(model, "scope_query", None)
                 if scoper:
@@ -651,10 +653,7 @@ class CursorPagination(BasePagination[T]):
                         base_cmp = (k_col < k_val) if k_dir == "desc" else (k_col > k_val)
                         cmp_expr = or_(base_cmp, k_col.is_(None)) if is_nullable else base_cmp
                 else:
-                    if k_val is None:
-                        cmp_expr = k_col.isnot(None)
-                    else:
-                        cmp_expr = k_col > k_val
+                    cmp_expr = k_col.isnot(None) if k_val is None else k_col > k_val
 
                 if cmp_expr is None:
                     continue

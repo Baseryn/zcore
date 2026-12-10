@@ -152,9 +152,7 @@ class UnitOfWork:
         if next_depth > 1:
             event_checkpoint = len(self._pending_events)
             savepoint = (
-                await self.session.begin_nested()
-                if hasattr(self.session, "begin_nested")
-                else None
+                await self.session.begin_nested() if hasattr(self.session, "begin_nested") else None
             )
             self._savepoints.append((next_depth, savepoint, event_checkpoint))
 
