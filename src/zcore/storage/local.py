@@ -72,6 +72,8 @@ class LocalStorageProvider(StorageProvider):
             Normalized POSIX storage key, or None if an explicit path attempts sandbox traversal.
         """
         cleaned = file_path_or_url.replace("\\", "/").strip()
+        if not cleaned or ".." in cleaned.split("/"):
+            return None
 
         if self.url_prefix and (
             cleaned == self.url_prefix or cleaned.startswith(f"{self.url_prefix}/")
@@ -81,8 +83,15 @@ class LocalStorageProvider(StorageProvider):
         try:
             cand = StdPath(cleaned).resolve()
             if cand.is_relative_to(self.base_path):
+                if cand == self.base_path:
+                    return None
                 return cand.relative_to(self.base_path).as_posix()
-            if StdPath(cleaned).is_absolute() or cleaned.startswith(("./", "../")):
+            if StdPath(cleaned).is_absolute() or cleaned.startswith("./"):
+                if not self.url_prefix and cleaned.startswith("/"):
+                    relative_candidate = cleaned.lstrip("/")
+                    sandbox_target = (self.base_path / relative_candidate).resolve()
+                    if sandbox_target.exists() or not cand.exists():
+                        return relative_candidate
                 return None
         except Exception:
             pass

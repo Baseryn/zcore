@@ -200,6 +200,15 @@ def get_settings(settings_class: type[T] = Settings) -> T:  # type: ignore[assig
 class SettingsProxy:
     """Proxy object providing lazy attribute access and forwarding to the active settings instance."""
 
+    __slots__ = ()
+
+    @property
+    def __dict__(self) -> dict[str, Any]:
+        return get_settings().__dict__
+
+    def __dir__(self) -> list[str]:
+        return dir(get_settings())
+
     def __getattr__(self, name: str) -> Any:
         return getattr(get_settings(), name)
 

@@ -61,7 +61,7 @@ storage = [
 ]
 crypto = [
     "argon2-cffi>=23.1.0",
-    "pyjwt>=2.8.0",
+    "pyjwt[crypto]>=2.8.0",
 ]
 dev = [
     "pytest>=8.0.0",
@@ -78,7 +78,7 @@ all = [
     "redis>=5.0.3",
     "aiofiles>=23.2.1",
     "argon2-cffi>=23.1.0",
-    "pyjwt>=2.8.0",
+    "pyjwt[crypto]>=2.8.0",
     "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
