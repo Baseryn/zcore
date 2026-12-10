@@ -6,11 +6,26 @@ from typing import Any, ClassVar
 
 import pytest
 from fastapi import Depends, FastAPI
-from sqlalchemy import String, event, select
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import MetaData, String, event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from zcore import Base, container, ctx, db_manager, get_db, settings
+from zcore import (
+    Base,
+    BaseRepository,
+    BaseRouter,
+    BaseService,
+    Kernel,
+    Plugin,
+    Zchema,
+    container,
+    ctx,
+    db_manager,
+    get_db,
+    register_exception_handlers,
+    settings,
+)
 from zcore.context.context import _request_context_store
 from zcore.kernel.events import EventDispatcher
 from zcore.security import UserProtocol, get_current_user_stub, get_optional_user_stub
@@ -22,6 +37,7 @@ from zcore.testing import (
     ZTest,
     ZTestClient,
     ZTestFixture,
+    setup_test_database,
 )
 from zcore.testing import (
     TestDatabaseSandbox as DbSandbox,
@@ -163,7 +179,7 @@ async def test_user_authentication_mocking():
 @pytest.mark.asyncio
 async def test_extra_user_attributes():
     uid = uuid.uuid4()
-    phone = "09120000000"
+    phone = "+15550100000"
 
     async with ZTestClient(
         dummy_app, user_id=uid, use_db=False, extra_user_attrs={"phone_number": phone}
@@ -274,7 +290,7 @@ class TestClassBasedExecution(BaseZTest):
     user_id = uuid.uuid4()
     is_superuser = True
     scopes: ClassVar[list[str]] = ["admin:delete"]
-    extra_user_attrs: ClassVar[dict[str, Any]] = {"phone_number": "09121111111"}
+    extra_user_attrs: ClassVar[dict[str, Any]] = {"phone_number": "+15550101111"}
 
     async def test_class_based_test_run(self):
         async with self.run() as client:
@@ -284,7 +300,7 @@ class TestClassBasedExecution(BaseZTest):
             assert data["id"] == str(self.user_id)
             assert data["is_superuser"] is True
             assert data["scopes"] == self.scopes
-            assert data["phone"] == "09121111111"
+            assert data["phone"] == "+15550101111"
 
 
 @pytest.mark.asyncio
@@ -356,6 +372,264 @@ async def test_test_database_sandbox_protects_primary_url_and_blocks_close(tmp_p
 
     assert db_manager._engine is original_engine
     assert db_manager.close is original_close
+
+
+def test_setup_test_database_outside_loop_and_ddl_hooks(tmp_path: Path):
+    orig_engine = db_manager._engine
+    orig_factory = db_manager._session_factory
+    isolated_url = f"sqlite+aiosqlite:///{(tmp_path / 'setup_sync.db').as_posix()}"
+    isolated_metadata = MetaData()
+
+    with pytest.raises(RuntimeError, match="active DATABASE_URL"):
+        setup_test_database(metadata=isolated_metadata, db_url=settings.DATABASE_URL)
+
+    try:
+        setup_test_database(
+            metadata=isolated_metadata,
+            db_url=isolated_url,
+            drop_first=True,
+            post_create_ddl="CREATE TABLE IF NOT EXISTS ddl_str (id INTEGER PRIMARY KEY)",
+        )
+        setup_test_database(
+            metadata=isolated_metadata,
+            db_url=isolated_url,
+            drop_first=False,
+            post_create_ddl=["CREATE TABLE IF NOT EXISTS ddl_list (id INTEGER PRIMARY KEY)"],
+        )
+        setup_test_database(
+            metadata=isolated_metadata,
+            db_url=isolated_url,
+            drop_first=False,
+            post_create_ddl=lambda conn: conn.execute(
+                text("CREATE TABLE IF NOT EXISTS ddl_sync (id INTEGER PRIMARY KEY)")
+            ),
+        )
+
+        async def verify_tables() -> set[str]:
+            db_manager.init_app(db_url=isolated_url)
+            try:
+                async with db_manager._engine.connect() as conn:
+                    rows = (
+                        await conn.execute(
+                            text("SELECT name FROM sqlite_master WHERE type='table'")
+                        )
+                    ).scalars().all()
+                    return set(rows)
+            finally:
+                await db_manager.close()
+
+        table_names = asyncio.run(verify_tables())
+        assert {"ddl_str", "ddl_list", "ddl_sync"}.issubset(table_names)
+    finally:
+        db_manager._engine = orig_engine
+        db_manager._session_factory = orig_factory
+
+
+@pytest.mark.asyncio
+async def test_setup_test_database_inside_running_loop_with_async_ddl(tmp_path: Path):
+    orig_engine = db_manager._engine
+    orig_factory = db_manager._session_factory
+    isolated_url = f"sqlite+aiosqlite:///{(tmp_path / 'setup_async.db').as_posix()}"
+    isolated_metadata = MetaData()
+
+    async def async_ddl(conn: Any) -> None:
+        await conn.execute(text("CREATE TABLE IF NOT EXISTS ddl_async (id INTEGER PRIMARY KEY)"))
+
+    try:
+        setup_test_database(
+            metadata=isolated_metadata,
+            db_url=isolated_url,
+            drop_first=True,
+            post_create_ddl=async_ddl,
+        )
+
+        db_manager.init_app(db_url=isolated_url)
+        try:
+            async with db_manager._engine.connect() as conn:
+                rows = (
+                    await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+                ).scalars().all()
+                assert "ddl_async" in set(rows)
+        finally:
+            await db_manager.close()
+    finally:
+        db_manager._engine = orig_engine
+        db_manager._session_factory = orig_factory
+
+
+@pytest.mark.asyncio
+async def test_ztest_client_vanilla_fastapi_with_user_model_and_custom_deps():
+    class CustomUserSchema(BaseModel):
+        id: uuid.UUID
+        is_active: bool = True
+        is_superuser: bool = False
+        scopes: list[str] = []
+        plan: str = "pro"
+
+    vanilla_app = FastAPI()
+
+    async def vanilla_get_db() -> AsyncSession:
+        raise NotImplementedError
+
+    async def vanilla_get_user() -> CustomUserSchema:
+        raise NotImplementedError
+
+    @vanilla_app.post("/vanilla-tasks")
+    async def create_vanilla_task(
+        title: str,
+        db: AsyncSession = Depends(vanilla_get_db),
+        user: CustomUserSchema = Depends(vanilla_get_user),
+    ):
+        task = DummyTask(title=f"{user.plan}:{title}")
+        db.add(task)
+        await db.flush()
+        return {"id": str(task.id), "title": task.title, "plan": user.plan}
+
+    uid = uuid.uuid4()
+    created_id = None
+
+    async with ZTestClient(
+        vanilla_app,
+        user_id=uid,
+        scopes=["tasks:create"],
+        use_db=True,
+        engine=db_manager._engine,
+        db_dependency=vanilla_get_db,
+        user_dependency=vanilla_get_user,
+        user_model=CustomUserSchema,
+        extra_user_attrs={"plan": "enterprise"},
+    ) as client:
+        res = await client.post("/vanilla-tasks?title=VanillaCheck")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["title"] == "enterprise:VanillaCheck"
+        assert body["plan"] == "enterprise"
+        created_id = body["id"]
+
+    assert vanilla_app.dependency_overrides == {}
+
+    async with db_manager.session() as session:
+        check = await session.execute(
+            select(DummyTask).where(DummyTask.id == uuid.UUID(created_id))
+        )
+        assert check.scalars().first() is None
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_modular_plugin_crud_lifecycle():
+    table_name = f"e2e_items_{uuid.uuid4().hex[:6]}"
+
+    class E2EItem(Base):
+        __tablename__ = table_name
+        id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+        name: Mapped[str] = mapped_column(String(100))
+
+    class E2EItemCreate(Zchema):
+        __model__ = table_name
+        name: str
+
+    class E2EItemUpdate(Zchema):
+        __model__ = table_name
+        name: str | None = None
+
+    class E2EItemOut(Zchema):
+        __model__ = table_name
+        id: uuid.UUID
+        name: str
+        model_config = ConfigDict(from_attributes=True)
+
+    class E2EItemRepo(BaseRepository[E2EItem]):
+        def __init__(self, db: AsyncSession) -> None:
+            super().__init__(E2EItem, db)
+
+    class E2EItemService(BaseService[E2EItem]):
+        def __init__(self, repository: E2EItemRepo) -> None:
+            super().__init__(E2EItem, repository)
+
+    class E2EItemRouter(BaseRouter[E2EItemCreate, E2EItemUpdate]):
+        model = E2EItem
+        create_schema = E2EItemCreate
+        update_schema = E2EItemUpdate
+        schema_out = E2EItemOut
+        service = E2EItemService
+        prefix = f"/{table_name}"
+
+    class E2EItemPlugin:
+        name = table_name
+        version = "0.1.0"
+        dependencies: ClassVar[list[str]] = []
+
+        def setup(self, app: FastAPI) -> None:
+            app.include_router(E2EItemRouter().router)
+
+        async def before_startup(self) -> None:
+            pass
+
+        async def on_startup(self) -> None:
+            pass
+
+        async def after_startup(self) -> None:
+            pass
+
+        async def on_shutdown(self) -> None:
+            pass
+
+    assert isinstance(E2EItemPlugin(), Plugin)
+
+    e2e_app = FastAPI()
+    kernel = Kernel()
+    kernel.add_plugin(E2EItemPlugin())
+    kernel.setup(e2e_app)
+    e2e_app.router.lifespan_context = kernel.lifespan
+    e2e_app.add_middleware(ScopedDependencyMiddleware)
+    e2e_app.add_middleware(RequestLogMiddleware)
+    register_exception_handlers(e2e_app)
+
+    async with db_manager._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    try:
+        scopes = [
+            f"{table_name}:create",
+            f"{table_name}:view",
+            f"{table_name}:listview",
+            f"{table_name}:update",
+            f"{table_name}:delete",
+        ]
+        async with ZTestClient(
+            e2e_app,
+            user_id=uuid.uuid4(),
+            scopes=scopes,
+            use_db=True,
+            engine=db_manager._engine,
+        ) as client:
+            r_post = await client.post(f"/{table_name}/", json={"name": "Widget"})
+            assert r_post.status_code == 201
+            item_id = r_post.json()["data"]["id"]
+
+            r_get = await client.get(f"/{table_name}/{item_id}")
+            assert r_get.status_code == 200
+            assert r_get.json()["data"]["name"] == "Widget"
+
+            r_patch = await client.patch(f"/{table_name}/{item_id}", json={"name": "Widget Pro"})
+            assert r_patch.status_code == 200
+            assert r_patch.json()["data"]["name"] == "Widget Pro"
+
+            r_search = await client.post(
+                f"/{table_name}/search",
+                json={"filters": [{"field": "name", "op": "contains", "value": "Pro"}]},
+            )
+            assert r_search.status_code == 200
+            assert len(r_search.json()["data"]) == 1
+
+            r_del = await client.delete(f"/{table_name}/{item_id}")
+            assert r_del.status_code == 200
+
+            r_missing = await client.get(f"/{table_name}/{item_id}")
+            assert r_missing.status_code == 404
+    finally:
+        async with db_manager._engine.begin() as conn:
+            await conn.run_sync(E2EItem.__table__.drop, checkfirst=True)
 
 
 @pytest.mark.asyncio

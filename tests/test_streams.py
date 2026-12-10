@@ -57,6 +57,97 @@ async def test_stream_pubsub_lifecycle(num_subscribers: int) -> None:
 
 
 @pytest.mark.anyio
+async def test_stream_custom_multi_colon_channel_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_redis = MagicMock()
+    mock_pubsub = AsyncMock()
+    mock_redis.pubsub = MagicMock(return_value=mock_pubsub)
+    mock_redis.publish = AsyncMock()
+
+    user_id = uuid.uuid4()
+    payload = {"event": "notification_ready"}
+
+    async def mock_listen() -> AsyncGenerator[dict[str, Any], None]:
+        yield {
+            "type": "pmessage",
+            "channel": f"notifications:v1:user:{user_id}",
+            "data": json.dumps(payload),
+        }
+        while True:
+            await asyncio.sleep(1)
+
+    mock_pubsub.listen = mock_listen
+    monkeypatch.setattr(streams_module, "_stream_redis_client", mock_redis)
+
+    manager = StreamManager(channel_prefix="notifications:v1:user")
+    q = await manager.subscribe(user_id)
+    await asyncio.sleep(0.01)
+
+    mock_pubsub.psubscribe.assert_called_once_with("notifications:v1:user:*")
+    received = await asyncio.wait_for(q.get(), timeout=1.0)
+    assert received == payload
+
+    await manager.publish(user_id, {"ping": True})
+    mock_redis.publish.assert_called_once_with(
+        f"notifications:v1:user:{user_id}",
+        json.dumps({"ping": True}),
+    )
+
+    await manager.unsubscribe(user_id, q)
+    await asyncio.sleep(0.01)
+    mock_pubsub.punsubscribe.assert_called_once_with("notifications:v1:user:*")
+
+
+@pytest.mark.anyio
+async def test_redis_bytes_pmessage_and_malformed_json_resilience(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_redis = MagicMock()
+    mock_pubsub = AsyncMock()
+    mock_redis.pubsub = MagicMock(return_value=mock_pubsub)
+
+    user_id = uuid.uuid4()
+    payload = {"status": "ok"}
+
+    async def mock_listen_bytes() -> AsyncGenerator[dict[str, Any], None]:
+        yield {
+            "type": b"pmessage",
+            "channel": f"stream:user:{user_id}".encode(),
+            "data": json.dumps(payload),
+        }
+        while True:
+            await asyncio.sleep(1)
+
+    mock_pubsub.listen = mock_listen_bytes
+    monkeypatch.setattr(streams_module, "_stream_redis_client", mock_redis)
+
+    manager = StreamManager()
+    q = await manager.subscribe(user_id)
+    received = await asyncio.wait_for(q.get(), timeout=1.0)
+    assert received == payload
+    await manager.unsubscribe(user_id, q)
+    await asyncio.sleep(0.01)
+
+    mock_pubsub_bad = AsyncMock()
+
+    async def mock_listen_corrupt() -> AsyncGenerator[dict[str, Any], None]:
+        yield {
+            "type": b"pmessage",
+            "channel": f"stream:user:{user_id}".encode(),
+            "data": "{bad_json",
+        }
+
+    mock_pubsub_bad.listen = mock_listen_corrupt
+    mock_redis.pubsub = MagicMock(return_value=mock_pubsub_bad)
+
+    q2 = await manager.subscribe(user_id)
+    await asyncio.sleep(0.02)
+    mock_pubsub_bad.close.assert_called_once()
+    await manager.unsubscribe(user_id, q2)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "total_queues, overflow_index",
     [

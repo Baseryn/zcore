@@ -1,13 +1,23 @@
 import re
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from pydantic import BaseModel
+from pydantic.fields import FieldInfo
 
 from zcore import __version__
-from zcore.cli import main
-from zcore.cli.commands import find_zcore_projects, is_zcore_project
+from zcore.cli import main, prompt_init_interactive, prompt_startapp_interactive
+from zcore.cli.commands import (
+    _format_env_line,
+    find_zcore_projects,
+    is_zcore_project,
+    setup_virtualenv,
+    start_app,
+)
 from zcore.cli.ui import console, print_banner
 
 
@@ -128,6 +138,26 @@ def test_cli_startapp_scaffolding(
         assert models_content == ""
 
 
+def test_cli_startapp_hyphenated_and_custom_templated_components(run_in_tmp_path: Path) -> None:
+    start_app(
+        "user-profile",
+        target_dir=run_in_tmp_path,
+        templated_components=["models", "routers"],
+    )
+
+    app_dir = run_in_tmp_path / "user_profile"
+    assert app_dir.is_dir()
+    assert "class UserProfile(Base):" in (app_dir / "models.py").read_text(encoding="utf-8")
+    assert "class UserProfileRouter(BaseRouter):" in (app_dir / "routers.py").read_text(
+        encoding="utf-8"
+    )
+    assert (app_dir / "schemas.py").read_text(encoding="utf-8") == ""
+    assert (app_dir / "services.py").read_text(encoding="utf-8") == ""
+    assert (app_dir / "repositories.py").read_text(encoding="utf-8") == ""
+    assert (app_dir / "plugin.py").read_text(encoding="utf-8") == ""
+    assert (app_dir / "test_user_profile.py").read_text(encoding="utf-8") == ""
+
+
 def test_cli_startapp_collision(run_in_tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project_name = "test_project"
     init_args = ["zc", "init", project_name, "-y"]
@@ -173,6 +203,80 @@ def test_cli_genenv_default(run_in_tmp_path: Path) -> None:
     assert "DEBUG=True" in content
 
 
+def test_cli_genenv_custom_settings_with_local_project_imports(
+    run_in_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj_name = "custom_genenv_proj"
+    proj_dir = run_in_tmp_path / proj_name
+    proj_dir.mkdir()
+    (proj_dir / "__init__.py").write_text("", encoding="utf-8")
+    (proj_dir / "local_mod.py").write_text("LOCAL_FLAG = 'ok'\n", encoding="utf-8")
+    (proj_dir / "main.py").write_text(
+        "from local_mod import LOCAL_FLAG\n"
+        "from zcore.config import Settings\n\n"
+        "class CustomGenenvSettings(Settings):\n"
+        "    CUSTOM_API_KEY: str = 'secret_default'\n"
+        "    ITEMS_LIST: list[str] = ['alpha', 'beta']\n"
+        "    SPACED_LABEL: str = 'hello world'\n"
+        "    EMPTY_STR: str = ''\n"
+        "    OPTIONAL_TOKEN: str | None = None\n"
+        "    MARKER: str = LOCAL_FLAG\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(proj_dir)
+    orig_sys_path = list(sys.path)
+    try:
+        with patch.object(sys, "argv", ["zc", "genenv"]):
+            main()
+
+        env_content = (proj_dir / ".env.example").read_text(encoding="utf-8")
+        assert "CUSTOM_API_KEY=secret_default" in env_content
+        assert 'ITEMS_LIST=["alpha", "beta"]' in env_content
+        assert 'SPACED_LABEL="hello world"' in env_content
+        assert 'EMPTY_STR=""' in env_content
+        assert "# OPTIONAL_TOKEN=" in env_content
+        assert "MARKER=ok" in env_content
+        assert "# DATABASE=" in env_content
+    finally:
+        for mod_name in (f"{proj_name}.main", proj_name, "local_mod"):
+            sys.modules.pop(mod_name, None)
+        sys.path[:] = orig_sys_path
+
+
+def test_format_env_line_variants() -> None:
+    class NestedCfg(BaseModel):
+        host: str = "localhost"
+
+    class SampleModel(BaseModel):
+        nested: NestedCfg
+        optional_nested: NestedCfg | None = None
+        flag: bool = False
+        ratio: float = 1.5
+        tags_tuple: tuple[str, ...] = ("a", "b")
+        tags_set: set[int] = {1}
+        hash_str: str = "abc#def"
+        none_val: str | None = None
+
+    assert _format_env_line("NESTED", SampleModel.model_fields["nested"]) == "# NESTED="
+    assert (
+        _format_env_line("OPT_NESTED", SampleModel.model_fields["optional_nested"])
+        == "# OPT_NESTED="
+    )
+    assert _format_env_line("FLAG", SampleModel.model_fields["flag"]) == "FLAG=False"
+    assert _format_env_line("RATIO", SampleModel.model_fields["ratio"]) == "RATIO=1.5"
+    assert (
+        _format_env_line("TAGS_TUPLE", SampleModel.model_fields["tags_tuple"])
+        == 'TAGS_TUPLE=["a", "b"]'
+    )
+    assert _format_env_line("TAGS_SET", SampleModel.model_fields["tags_set"]) == "TAGS_SET=[1]"
+    assert (
+        _format_env_line("HASH_STR", SampleModel.model_fields["hash_str"]) == 'HASH_STR="abc#def"'
+    )
+    assert _format_env_line("NONE_VAL", SampleModel.model_fields["none_val"]) == "# NONE_VAL="
+    assert _format_env_line("REQ_VAL", FieldInfo(annotation=str)) == "# REQ_VAL="
+
+
 def test_cli_genenv_custom_output(run_in_tmp_path: Path) -> None:
     test_args = ["zc", "genenv", "-o", "custom.env"]
     with patch.object(sys, "argv", test_args):
@@ -198,6 +302,66 @@ def test_cli_genenv_collision_and_force(run_in_tmp_path: Path) -> None:
         main()
     assert existing_file.read_text(encoding="utf-8") != "old_content"
     assert "DATABASE_URL=" in existing_file.read_text(encoding="utf-8")
+
+
+def test_setup_virtualenv_uv_pip_and_failure(run_in_tmp_path: Path) -> None:
+    with patch("subprocess.run") as mock_run:
+        assert setup_virtualenv(run_in_tmp_path, pkg_manager="uv") is True
+        assert mock_run.call_count == 2
+        assert mock_run.call_args_list[0][0][0] == ["uv", "venv", ".venv"]
+        assert mock_run.call_args_list[1][0][0] == [
+            "uv",
+            "pip",
+            "install",
+            "-r",
+            "requirements.txt",
+        ]
+
+    with patch("subprocess.run") as mock_run:
+        assert setup_virtualenv(run_in_tmp_path, pkg_manager="pip") is True
+        assert mock_run.call_count == 2
+        assert mock_run.call_args_list[0][0][0] == [sys.executable, "-m", "venv", ".venv"]
+        assert mock_run.call_args_list[1][0][0][1:] == [
+            "-m",
+            "pip",
+            "install",
+            "-r",
+            "requirements.txt",
+        ]
+
+    with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "uv")):
+        assert setup_virtualenv(run_in_tmp_path, pkg_manager="uv") is False
+
+
+def test_interactive_init_and_startapp_prompts(run_in_tmp_path: Path) -> None:
+    with (
+        patch("questionary.text", return_value=SimpleNamespace(ask=lambda: "interactive_api")),
+        patch(
+            "questionary.select",
+            side_effect=[
+                SimpleNamespace(ask=lambda: "postgres"),
+                SimpleNamespace(ask=lambda: False),
+            ],
+        ),
+    ):
+        prompt_init_interactive()
+
+    assert (run_in_tmp_path / "interactive_api" / "main.py").is_file()
+
+    with (
+        patch("questionary.text", return_value=SimpleNamespace(ask=lambda: "billing")),
+        patch("questionary.select", return_value=SimpleNamespace(ask=lambda: "custom")),
+        patch("questionary.checkbox", return_value=SimpleNamespace(ask=lambda: ["models"])),
+    ):
+        prompt_startapp_interactive(target_dir=run_in_tmp_path / "interactive_api")
+
+    billing_dir = run_in_tmp_path / "interactive_api" / "billing"
+    assert (billing_dir / "models.py").read_text(encoding="utf-8") != ""
+    assert (billing_dir / "routers.py").read_text(encoding="utf-8") == ""
+
+    with patch("questionary.text", return_value=SimpleNamespace(ask=lambda: None)):
+        prompt_init_interactive()
+        prompt_startapp_interactive()
 
 
 def test_cli_run_outside_project_root(run_in_tmp_path: Path) -> None:
