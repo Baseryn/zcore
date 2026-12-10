@@ -183,10 +183,9 @@ class TestDatabaseSandbox(ZTestFixture):
         self._original_session_factory = getattr(db_manager, "_session_factory", None)
         self._original_close = db_manager.close
 
-        if (
-            self._original_engine is None
-            or normalize_db_url(self._original_engine.url) != normalize_db_url(target_url)
-        ):
+        if self._original_engine is None or normalize_db_url(
+            self._original_engine.url
+        ) != normalize_db_url(target_url):
             db_manager.init_app(db_url=target_url)
             self._created_engine = db_manager._engine
 

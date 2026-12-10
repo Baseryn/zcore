@@ -53,7 +53,9 @@ class Zchema(BaseModel):
 
         normalized_model = model_name.lower()
         raw_action = ctx.get("action")
-        normalized_action = raw_action.lower() if isinstance(raw_action, str) and raw_action else None
+        normalized_action = (
+            raw_action.lower() if isinstance(raw_action, str) and raw_action else None
+        )
         restricted = ctx.restricted_fields
 
         for path in restricted:
@@ -65,7 +67,9 @@ class Zchema(BaseModel):
                     relative_paths.add(schema_fields_lower[normalized_action])
                 else:
                     relative_paths.add("*")
-            elif normalized_action and path_low.startswith(f"{normalized_model}.{normalized_action}."):
+            elif normalized_action and path_low.startswith(
+                f"{normalized_model}.{normalized_action}."
+            ):
                 rel_part = path.split(".", 2)[2]
                 relative_paths.add(_normalize_rel_path(rel_part))
             elif path_low.startswith(f"{normalized_model}."):

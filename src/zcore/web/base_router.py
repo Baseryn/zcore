@@ -8,6 +8,7 @@ with clean declarative syntax, single and composite primary key auto-detection, 
 authentication, and weighted route specificity sorting.
 """
 
+import contextlib
 import inspect as py_inspect
 import re
 import types
@@ -363,9 +364,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             return all(key in target and target[key] is not None for key, _ in pk_specs)
         if isinstance(target, (tuple, list)):
             return len(target) == len(pk_specs)
-        if getattr(self, "model", None) is not None and isinstance(target, self.model):
-            return True
-        return False
+        return bool(getattr(self, "model", None) is not None and isinstance(target, self.model))
 
     def _validate_schema_configurations(self) -> None:
         """Perform validation checks on configured route schema definitions.
@@ -1088,10 +1087,8 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 val = getattr(self.model, attr, None)
                 if isinstance(val, str) and val:
                     prefixes.add(val.lower())
-            try:
+            with contextlib.suppress(Exception):
                 field_names.update(k.lower() for k in get_valid_column_keys(inspect(self.model)))
-            except Exception:
-                pass
 
         for schema_cls in (
             self.create_schema,
@@ -1212,14 +1209,10 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             ValidationError: If any filter value fails column type coercion.
         """
         coerced_filters = {
-            k: coerce_column_value(getattr(self.model, k), v)
-            if hasattr(self.model, k)
-            else v
+            k: coerce_column_value(getattr(self.model, k), v) if hasattr(self.model, k) else v
             for k, v in pk_filters.items()
         }
-        base_query = (
-            select(self.model) if include_deleted else service.repository._get_base_query()
-        )
+        base_query = select(self.model) if include_deleted else service.repository._get_base_query()
         query = base_query.filter_by(**coerced_filters).limit(2)
         result = await service.repository.db.execute(query)
         records = list(result.unique().scalars().all())

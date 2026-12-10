@@ -97,10 +97,8 @@ class StreamManager:
             self._pubsub_task = asyncio.create_task(self._listen_to_redis(pubsub))
         except Exception as e:
             if pubsub is not None:
-                try:
+                with contextlib.suppress(Exception):
                     await pubsub.close()
-                except Exception:
-                    pass
             logger.error(f"Failed to subscribe to Redis PubSub: {e}")
 
     async def _listen_to_redis(self, pubsub: Any = None) -> None:
