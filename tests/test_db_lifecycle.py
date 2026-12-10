@@ -7,11 +7,27 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy import JSON, Column, Integer, String, select
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Float,
+    Integer,
+    Numeric,
+    String,
+    Uuid,
+    select,
+)
 
+import zcore.db.events as db_events_mod
 from zcore.config import DatabaseSettings, settings
-from zcore.db.setup import Base, DatabaseManager
+from zcore.db.events import dispatch_db_event, register_db_event_dispatcher
+from zcore.db.setup import Actions, Base, DatabaseManager
 from zcore.db.uow import UnitOfWork
+from zcore.db.utils import coerce_column_value, is_field_restricted, register_model_aliases
+from zcore.exceptions.base import ValidationError
 from zcore.kernel.events import EventDispatcher
 
 
@@ -31,6 +47,100 @@ async def test_db_manager_init(db_url: str, pool_size: int, max_overflow: int) -
     assert manager._session_factory is not None
 
     await manager.close()
+
+
+def test_db_manager_non_sqlite_vs_sqlite_engine_kwargs() -> None:
+    manager = DatabaseManager()
+    mock_engine = MagicMock()
+    mock_engine.dialect.name = "postgresql"
+    mock_engine.sync_engine.dialect.name = "postgresql"
+
+    with (
+        patch("zcore.db.setup.create_async_engine", return_value=mock_engine) as mock_create,
+        patch.object(manager, "_register_query_logger"),
+    ):
+        cfg = DatabaseSettings(
+            url="postgresql+asyncpg://user:pass@localhost:5432/app",
+            pool_size=12,
+            max_overflow=24,
+            pool_recycle=900,
+            connect_args={"ssl": "require"},
+            execution_options={"isolation_level": "READ COMMITTED"},
+            extra_engine_kwargs={"echo_pool": True},
+        )
+        manager.init_app(config=cfg)
+
+        _, kwargs = mock_create.call_args
+        assert kwargs["pool_size"] == 12
+        assert kwargs["max_overflow"] == 24
+        assert kwargs["pool_recycle"] == 900
+        assert kwargs["connect_args"] == {"ssl": "require"}
+        assert kwargs["execution_options"] == {"isolation_level": "READ COMMITTED"}
+        assert kwargs["echo_pool"] is True
+
+    mock_sqlite_engine = MagicMock()
+    mock_sqlite_engine.dialect.name = "sqlite"
+    mock_sqlite_engine.sync_engine.dialect.name = "sqlite"
+
+    with (
+        patch(
+            "zcore.db.setup.create_async_engine", return_value=mock_sqlite_engine
+        ) as mock_create_sqlite,
+        patch.object(manager, "_register_query_logger"),
+    ):
+        manager.init_app(db_url="sqlite+aiosqlite:///:memory:", pool_size=12, max_overflow=24)
+        _, sqlite_kwargs = mock_create_sqlite.call_args
+        assert "pool_size" not in sqlite_kwargs
+        assert "max_overflow" not in sqlite_kwargs
+        assert "pool_recycle" not in sqlite_kwargs
+
+
+def test_base_actions_and_missing_tablename_error() -> None:
+    class ValidActionModel(Base):
+        __tablename__ = "valid_orders"
+        id = Column(Integer, primary_key=True)
+
+    actions = ValidActionModel.actions()
+    assert isinstance(actions, Actions)
+    assert actions.LISTVIEW == "valid_orders:listview"
+    assert actions.VIEW == "valid_orders:view"
+    assert actions.CREATE == "valid_orders:create"
+    assert actions.UPDATE == "valid_orders:update"
+    assert actions.DELETE == "valid_orders:delete"
+    assert actions.LOOKUP == "valid_orders:lookup"
+
+    class AbstractModelWithoutTable(Base):
+        __abstract__ = True
+
+    with pytest.raises(AttributeError, match="does not have a __tablename__"):
+        AbstractModelWithoutTable.actions()
+
+
+@pytest.mark.anyio
+async def test_db_events_dispatch_and_error_isolation() -> None:
+    original_dispatcher = db_events_mod._global_dispatcher
+    try:
+        db_events_mod._global_dispatcher = None
+        await dispatch_db_event("item.created", {"id": 1})
+
+        dispatcher = EventDispatcher()
+        received: list[Any] = []
+
+        async def ok_listener(payload: Any) -> None:
+            received.append(payload)
+
+        dispatcher.subscribe("item.created", ok_listener)
+        register_db_event_dispatcher(dispatcher)
+
+        await dispatch_db_event("item.created", {"id": 42})
+        assert received == [{"id": 42}]
+
+        failing_dispatcher = MagicMock()
+        failing_dispatcher.dispatch = AsyncMock(side_effect=RuntimeError("dispatcher crash"))
+        register_db_event_dispatcher(failing_dispatcher)
+        await dispatch_db_event("item.failed", {"id": 99})
+    finally:
+        db_events_mod._global_dispatcher = original_dispatcher
 
 
 @pytest.mark.parametrize(
@@ -183,11 +293,20 @@ async def test_db_manager_sql_logger_timing(monkeypatch: pytest.MonkeyPatch) -> 
         listeners["after_cursor_execute"](None, None, "SELECT 1", {}, mock_context, False)
         mock_logger.info.assert_called_once()
 
-        mock_logger.reset_mock()
-        listeners["after_cursor_execute"](
-            None, None, "SELECT * FROM pg_catalog.pg_tables", {}, mock_context, False
-        )
-        mock_logger.info.assert_not_called()
+        for filtered_sql in (
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT sp1",
+            "RELEASE SAVEPOINT sp1",
+            "SELECT pg_backend_pid()",
+            "SELECT * FROM pg_catalog.pg_tables",
+            "SELECT * FROM information_schema.tables",
+            "SELECT name FROM sqlite_master",
+        ):
+            mock_logger.reset_mock()
+            listeners["after_cursor_execute"](None, None, filtered_sql, {}, mock_context, False)
+            mock_logger.info.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -350,7 +469,60 @@ async def test_uow_nested_savepoint_rollback_preserves_outer_transaction() -> No
 
 
 @pytest.mark.anyio
-async def test_uow_reentrant_same_instance_explicit_inner_rollback() -> None:
+async def test_uow_three_level_nested_rollback_trims_child_savepoint_and_events() -> None:
+    table_name = f"uow_three_lvl_{uuid.uuid4().hex[:6]}"
+
+    class UowThreeLvlModel(Base):
+        __tablename__ = table_name
+        id = Column(Integer, primary_key=True, autoincrement=True)
+        label = Column(String, nullable=False)
+
+    manager = DatabaseManager()
+    manager.init_app(db_url="sqlite+aiosqlite:///:memory:")
+    async with manager._engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    dispatcher = EventDispatcher()
+    dispatched: list[str] = []
+    dispatcher.subscribe("e1", lambda _: dispatched.append("e1"))
+    dispatcher.subscribe("e2", lambda _: dispatched.append("e2"))
+    dispatcher.subscribe("e3", lambda _: dispatched.append("e3"))
+
+    async with manager.session() as session:
+        uow1 = UnitOfWork(session, dispatcher)
+        uow2 = UnitOfWork(session, dispatcher)
+        uow3 = UnitOfWork(session, dispatcher)
+
+        async with uow1:
+            session.add(UowThreeLvlModel(label="row_1"))
+            await session.flush()
+            uow1.register_event("e1", {})
+
+            with pytest.raises(RuntimeError, match="lvl2 fail"):
+                async with uow2:
+                    session.add(UowThreeLvlModel(label="row_2"))
+                    await session.flush()
+                    uow2.register_event("e2", {})
+
+                    async with uow3:
+                        session.add(UowThreeLvlModel(label="row_3"))
+                        await session.flush()
+                        uow3.register_event("e3", {})
+
+                    raise RuntimeError("lvl2 fail")
+
+            assert session.info["uow_depth"] == 1
+
+    async with manager.session() as verify_session:
+        rows = (await verify_session.execute(select(UowThreeLvlModel))).scalars().all()
+        assert [r.label for r in rows] == ["row_1"]
+
+    assert dispatched == ["e1"]
+    await manager.close()
+
+
+@pytest.mark.anyio
+async def test_uow_reentrant_same_instance_explicit_inner_rollback_and_post_events() -> None:
     table_name = f"uow_reentrant_{uuid.uuid4().hex[:6]}"
 
     class UowReentrantModel(Base):
@@ -365,15 +537,16 @@ async def test_uow_reentrant_same_instance_explicit_inner_rollback() -> None:
 
     dispatcher = EventDispatcher()
     dispatched: list[str] = []
-    dispatcher.subscribe("outer.done", lambda _: dispatched.append("outer.done"))
+    dispatcher.subscribe("outer.before", lambda _: dispatched.append("outer.before"))
     dispatcher.subscribe("inner.dropped", lambda _: dispatched.append("inner.dropped"))
+    dispatcher.subscribe("outer.after", lambda _: dispatched.append("outer.after"))
 
     async with manager.session() as session:
         shared_uow = UnitOfWork(session, dispatcher)
         async with shared_uow:
             session.add(UowReentrantModel(label="kept"))
             await session.flush()
-            shared_uow.register_event("outer.done", {})
+            shared_uow.register_event("outer.before", {})
 
             async with shared_uow:
                 session.add(UowReentrantModel(label="rolled_back"))
@@ -381,6 +554,7 @@ async def test_uow_reentrant_same_instance_explicit_inner_rollback() -> None:
                 shared_uow.register_event("inner.dropped", {})
                 await shared_uow.rollback()
 
+            shared_uow.register_event("outer.after", {})
             assert session.info["uow_depth"] == 1
 
         assert session.info["uow_depth"] == 0
@@ -390,7 +564,7 @@ async def test_uow_reentrant_same_instance_explicit_inner_rollback() -> None:
         rows = (await verify_session.execute(select(UowReentrantModel))).scalars().all()
         assert [r.label for r in rows] == ["kept"]
 
-    assert dispatched == ["outer.done"]
+    assert dispatched == ["outer.before", "outer.after"]
     await manager.close()
 
 
@@ -503,6 +677,76 @@ def test_sql_query_logger_slow_query_threshold(monkeypatch: pytest.MonkeyPatch) 
         with patch("time.perf_counter", return_value=1000.20):
             listeners["after_cursor_execute"](None, None, "SELECT 1", {}, slow_context, False)
         mock_logger.info.assert_called_once()
+
+
+def test_coerce_column_value_edge_cases() -> None:
+    class CoercionModel(Base):
+        __tablename__ = f"coercion_{uuid.uuid4().hex[:6]}"
+        id = Column(Integer, primary_key=True)
+        dt_tz = Column(DateTime(timezone=True))
+        dt_naive = Column(DateTime(timezone=False))
+        only_date = Column(Date)
+        flag = Column(Boolean)
+        score = Column(Float)
+        amount = Column(Numeric(10, 2))
+        uid = Column(Uuid)
+
+    assert coerce_column_value(CoercionModel.id, None) is None
+
+    tz_from_z = coerce_column_value(CoercionModel.dt_tz, "2026-12-09T10:00:00Z")
+    assert tz_from_z == datetime.datetime(2026, 12, 9, 10, 0, 0, tzinfo=datetime.UTC)
+
+    tz_from_naive = coerce_column_value(
+        CoercionModel.dt_tz, datetime.datetime(2026, 12, 9, 10, 0, 0)
+    )
+    assert tz_from_naive.tzinfo == datetime.UTC
+
+    naive_from_offset = coerce_column_value(
+        CoercionModel.dt_naive, "2026-12-09T12:00:00+02:00"
+    )
+    assert naive_from_offset == datetime.datetime(2026, 12, 9, 10, 0, 0)
+    assert naive_from_offset.tzinfo is None
+
+    assert coerce_column_value(CoercionModel.only_date, "2026-12-09T15:30:00") == datetime.date(
+        2026, 12, 9
+    )
+    assert coerce_column_value(
+        CoercionModel.only_date, datetime.datetime(2026, 12, 9, 15, 30, 0)
+    ) == datetime.date(2026, 12, 9)
+
+    for truthy in ("t", "y", "yes", "1", "true", True):
+        assert coerce_column_value(CoercionModel.flag, truthy) is True
+    for falsy in ("f", "n", "no", "0", "false", False):
+        assert coerce_column_value(CoercionModel.flag, falsy) is False
+
+    with pytest.raises(ValidationError):
+        coerce_column_value(CoercionModel.flag, "maybe")
+
+    for col in (CoercionModel.id, CoercionModel.score, CoercionModel.amount):
+        with pytest.raises(ValidationError):
+            coerce_column_value(col, True)
+
+    assert coerce_column_value(CoercionModel.amount, 12.34) == Decimal("12.34")
+    assert coerce_column_value(
+        CoercionModel.uid, "12345678-1234-5678-1234-567812345678"
+    ) == uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+
+def test_is_field_restricted_with_registered_aliases() -> None:
+    class AliasTargetModel(Base):
+        __tablename__ = f"tb_accounts_{uuid.uuid4().hex[:6]}"
+        id = Column(Integer, primary_key=True)
+        balance = Column(Integer)
+        title = Column(String)
+
+    register_model_aliases(AliasTargetModel, ["account_domain"])
+
+    rules = {"account_domain.view.balance"}
+    assert is_field_restricted("balance", AliasTargetModel, rules, action="view") is True
+    assert is_field_restricted("balance", AliasTargetModel, rules, action="create") is False
+    assert is_field_restricted("title", AliasTargetModel, rules, action="view") is False
+
+    assert is_field_restricted("title", AliasTargetModel, {"account_domain"}, action="view") is True
 
 
 @pytest.mark.anyio

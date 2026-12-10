@@ -184,6 +184,30 @@ def test_redundant_dependencies() -> None:
 
 
 @pytest.mark.anyio
+async def test_duplicate_plugin_name_replaces_previous() -> None:
+    kernel = Kernel()
+    log_first: list[str] = []
+    log_second: list[str] = []
+    app = FastAPI()
+
+    kernel.add_plugin(TrackedPlugin("auth", [], log_first))
+    kernel.add_plugin(TrackedPlugin("auth", [], log_second))
+    kernel.setup(app)
+
+    async with kernel.lifespan(app):
+        pass
+
+    assert log_first == []
+    assert log_second == [
+        "auth:setup",
+        "auth:before_startup",
+        "auth:on_startup",
+        "auth:after_startup",
+        "auth:on_shutdown",
+    ]
+
+
+@pytest.mark.anyio
 async def test_exception_in_before_startup() -> None:
     kernel = Kernel()
     log: list[str] = []
@@ -215,6 +239,31 @@ async def test_exception_in_on_startup() -> None:
 
 
 @pytest.mark.anyio
+async def test_partial_startup_failure_only_shuts_down_started_plugins() -> None:
+    kernel = Kernel()
+    log: list[str] = []
+    app = FastAPI()
+    kernel.add_plugin(TrackedPlugin("A", [], log))
+    kernel.add_plugin(TrackedPlugin("B", ["A"], log, fail_phase="on_startup"))
+    kernel.setup(app)
+    log.clear()
+
+    with (
+        patch("zcore.cache.base.close_cache", new_callable=AsyncMock) as mock_close_cache,
+        patch("zcore.db.setup.db_manager.close", new_callable=AsyncMock) as mock_db_close,
+        pytest.raises(ValueError, match="on_startup failure"),
+    ):
+        async with kernel.lifespan(app):
+            pass
+
+    assert "A:on_startup" in log
+    assert "A:on_shutdown" in log
+    assert "B:on_shutdown" not in log
+    mock_close_cache.assert_called_once()
+    mock_db_close.assert_called_once()
+
+
+@pytest.mark.anyio
 async def test_exception_in_after_startup() -> None:
     kernel = Kernel()
     log: list[str] = []
@@ -243,6 +292,28 @@ async def test_shutdown_failures_robustness() -> None:
         assert mock_log_exc.call_args[1]["plugin"] == "B"
     assert "B:on_shutdown" not in log
     assert "A:on_shutdown" in log
+
+
+@pytest.mark.anyio
+async def test_cache_close_failure_does_not_skip_db_close() -> None:
+    kernel = Kernel()
+    app = FastAPI()
+    kernel.setup(app)
+
+    with (
+        patch(
+            "zcore.cache.base.close_cache",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("cache shutdown boom"),
+        ),
+        patch("zcore.db.setup.db_manager.close", new_callable=AsyncMock) as mock_db_close,
+        patch("zcore.kernel.engine.logger.exception") as mock_log_exc,
+    ):
+        async with kernel.lifespan(app):
+            pass
+
+        mock_db_close.assert_called_once()
+        mock_log_exc.assert_called_once()
 
 
 def test_event_dispatcher_registration() -> None:

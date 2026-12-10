@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from zcore.kernel.di import IoCContainer, _current_scope_id, _scoped_instances
 from zcore.kernel.events import EventDispatcher, on_event
 
 
@@ -234,6 +235,68 @@ async def test_register_listeners_lazy_resolution() -> None:
     assert container.resolutions == 2
     assert len(instances) == 2
     assert instances[0] is not instances[1]
+
+
+@pytest.mark.anyio
+async def test_register_listeners_with_scoped_ioc_container() -> None:
+    class ScopedListenerService:
+        def __init__(self) -> None:
+            self.instance_id = uuid.uuid4()
+
+        @on_event("scoped.evt")
+        async def handle(self) -> uuid.UUID:
+            return self.instance_id
+
+    ioc = IoCContainer()
+    ioc.register_scoped(ScopedListenerService, ScopedListenerService)
+    dispatcher = EventDispatcher()
+    dispatcher.register_listeners(ScopedListenerService, ioc)
+
+    t1_scope = _current_scope_id.set("scope-1")
+    t1_inst = _scoped_instances.set({})
+    try:
+        res1_a = await dispatcher.dispatch("scoped.evt")
+        res1_b = await dispatcher.dispatch("scoped.evt")
+        assert res1_a[0] == res1_b[0]
+    finally:
+        _scoped_instances.reset(t1_inst)
+        _current_scope_id.reset(t1_scope)
+
+    t2_scope = _current_scope_id.set("scope-2")
+    t2_inst = _scoped_instances.set({})
+    try:
+        res2 = await dispatcher.dispatch("scoped.evt")
+        assert res2[0] != res1_a[0]
+    finally:
+        _scoped_instances.reset(t2_inst)
+        _current_scope_id.reset(t2_scope)
+
+
+@pytest.mark.anyio
+async def test_unsubscribe_during_dispatch_safety() -> None:
+    dispatcher = EventDispatcher()
+    executed: list[str] = []
+
+    def h2() -> str:
+        executed.append("h2")
+        return "h2"
+
+    def h1() -> str:
+        executed.append("h1")
+        dispatcher.unsubscribe("mut.evt", h2)
+        return "h1"
+
+    dispatcher.subscribe("mut.evt", h1)
+    dispatcher.subscribe("mut.evt", h2)
+
+    res1 = await dispatcher.dispatch("mut.evt")
+    assert res1 == ["h1", "h2"]
+    assert executed == ["h1", "h2"]
+
+    executed.clear()
+    res2 = await dispatcher.dispatch("mut.evt")
+    assert res2 == ["h1"]
+    assert executed == ["h1"]
 
 
 @pytest.mark.anyio

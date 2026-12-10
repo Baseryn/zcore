@@ -1,4 +1,6 @@
 import importlib
+import io
+import json
 import logging
 import sys
 from typing import Any
@@ -32,6 +34,32 @@ def test_logging_format_by_environment(
         mock_configure.assert_called_once()
         root_logger = logging.getLogger()
         assert len(root_logger.handlers) > 0
+        formatter = root_logger.handlers[0].formatter
+        assert isinstance(formatter.processors[-1], expected_renderer_cls)
+
+
+@pytest.mark.parametrize(
+    "debug_flag, json_format, expected_renderer_cls",
+    [
+        (True, True, structlog.processors.JSONRenderer),
+        (False, False, structlog.dev.ConsoleRenderer),
+    ],
+)
+def test_json_format_overrides_debug_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    debug_flag: bool,
+    json_format: bool,
+    expected_renderer_cls: type[Any],
+) -> None:
+    monkeypatch.setattr(settings, "DEBUG", debug_flag)
+
+    import zcore.logging.config as logging_config
+
+    importlib.reload(logging_config)
+
+    with patch("structlog.configure"):
+        logging_config.setup_logging(config=LoggingSettings(json_format=json_format))
+        root_logger = logging.getLogger()
         formatter = root_logger.handlers[0].formatter
         assert isinstance(formatter.processors[-1], expected_renderer_cls)
 
@@ -149,12 +177,15 @@ def test_shared_processors_chain_integrity(monkeypatch: pytest.MonkeyPatch) -> N
         ("DEBUG", logging.DEBUG),
         ("INFO", logging.INFO),
         ("WARNING", logging.WARNING),
+        (logging.ERROR, logging.ERROR),
+        ("NONEXISTENT_LEVEL", logging.INFO),
     ],
 )
 def test_dynamic_log_level_configuration(
-    monkeypatch: pytest.MonkeyPatch, log_level_setting: str, expected_level: int
+    monkeypatch: pytest.MonkeyPatch, log_level_setting: Any, expected_level: int
 ) -> None:
-    monkeypatch.setattr(settings, "LOG_LEVEL", log_level_setting)
+    if isinstance(log_level_setting, str):
+        monkeypatch.setattr(settings, "LOG_LEVEL", log_level_setting)
 
     import zcore.logging.config as logging_config
 
@@ -163,6 +194,40 @@ def test_dynamic_log_level_configuration(
     with patch("structlog.configure"):
         logging_config.setup_logging(log_level=log_level_setting)
         assert logging.getLogger().level == expected_level
+
+
+def test_json_exception_logging_and_multilingual_utf8_output() -> None:
+    import zcore.logging.config as logging_config
+
+    importlib.reload(logging_config)
+    stream = io.StringIO()
+    stream_handler = logging.StreamHandler(stream)
+
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(request_id="req-json-123")
+
+    try:
+        logging_config.setup_logging(
+            config=LoggingSettings(level="INFO", json_format=True),
+            extra_handlers=[stream_handler],
+        )
+        test_logger = structlog.get_logger("test.json.exception")
+        try:
+            raise ValueError("Boom 🚀 café")
+        except ValueError:
+            test_logger.exception("Operation failed")
+
+        lines = [line for line in stream.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 1
+        parsed = json.loads(lines[0])
+        assert parsed["request_id"] == "req-json-123"
+        assert parsed["level"] == "error"
+        assert parsed["event"] == "Operation failed"
+        assert "ValueError" in parsed["exception"]
+        assert "café" in parsed["exception"]
+    finally:
+        structlog.contextvars.clear_contextvars()
+        logging.getLogger().handlers.clear()
 
 
 def test_log_filtering_enforcement_in_action() -> None:
