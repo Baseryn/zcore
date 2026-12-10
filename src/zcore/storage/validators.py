@@ -6,6 +6,7 @@ of Service (DoS) attacks, and full-stream MIME-type verification using magic byt
 chunked payload inspection to detect masqueraded executable scripts and stored XSS vectors.
 """
 
+import contextlib
 import mimetypes
 import re
 
@@ -183,7 +184,11 @@ class SafeMimeTypeValidator(BaseStorageValidator):
     @staticmethod
     def _detect_magic_mime(header_bytes: bytes) -> str | None:
         """Detect MIME type strictly from leading magic byte signatures."""
-        if header_bytes.startswith(b"RIFF") and len(header_bytes) >= 12 and header_bytes[8:12] == b"WEBP":
+        if (
+            header_bytes.startswith(b"RIFF")
+            and len(header_bytes) >= 12
+            and header_bytes[8:12] == b"WEBP"
+        ):
             return "image/webp"
 
         for signature, mime in SIGNATURES.items():
@@ -238,17 +243,19 @@ class SafeMimeTypeValidator(BaseStorageValidator):
                         message="Security policy violation: Active scripts and embedded injections are strictly blocked."
                     )
 
-                tail = scan_buffer[-_SCAN_OVERLAP_SIZE:] if len(scan_buffer) > _SCAN_OVERLAP_SIZE else scan_buffer
+                tail = (
+                    scan_buffer[-_SCAN_OVERLAP_SIZE:]
+                    if len(scan_buffer) > _SCAN_OVERLAP_SIZE
+                    else scan_buffer
+                )
         except ValidationError:
             raise
         except Exception as e:
             logger.error(f"Failed to read file bytes for security verification: {e}")
             raise ValidationError(message="Failed to validate file signatures.")
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 file.file.seek(0)
-            except Exception:
-                pass
 
         detected_mime = self._detect_magic_mime(header_bytes)
 

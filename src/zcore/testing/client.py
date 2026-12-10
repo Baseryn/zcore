@@ -134,9 +134,10 @@ def setup_test_database(
             Defaults to False.
     """
     target_metadata = metadata or Base.metadata
-    target_url = db_url or getattr(
+    raw_target_url = db_url or getattr(
         settings, "DATABASE_TEST_URL", "sqlite+aiosqlite:///zcore_test.db"
     )
+    target_url: str = str(raw_target_url) if raw_target_url else "sqlite+aiosqlite:///zcore_test.db"
 
     if engine is None:
         assert_safe_test_db_url(target_url, allow_non_test_db=allow_non_test_db)
@@ -145,9 +146,8 @@ def setup_test_database(
         target_engine = engine
         if target_engine is None:
             current_engine = getattr(db_manager, "_engine", None)
-            if (
-                current_engine is None
-                or normalize_db_url(current_engine.url) != normalize_db_url(target_url)
+            if current_engine is None or normalize_db_url(current_engine.url) != normalize_db_url(
+                target_url
             ):
                 if current_engine is not None:
                     await db_manager.close()

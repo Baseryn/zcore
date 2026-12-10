@@ -358,9 +358,7 @@ class WriteServiceMixin(Generic[ModelType], AbstractService[ModelType]):
             return None
         return await self.repository.delete(record, force=force)
 
-    async def on_delete_multi(
-        self, ids: Sequence[Any], force: bool = False
-    ) -> Sequence[ModelType]:
+    async def on_delete_multi(self, ids: Sequence[Any], force: bool = False) -> Sequence[ModelType]:
         """Execute core batch-record deletions in database."""
         return await self.repository.delete_multi(ids, force=force)
 
