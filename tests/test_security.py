@@ -10,8 +10,8 @@ from pydantic import BaseModel, computed_field
 from zcore.config import settings
 from zcore.context import ctx
 from zcore.exceptions import AuthError, ForbiddenError
-from zcore.security import BaseAuth, HasScopes, Security
-from zcore.security.dependencies import get_optional_user_stub
+from zcore.security import BaseAuth, BasePermission, HasScopes, Security
+from zcore.security.dependencies import get_current_user_stub, get_optional_user_stub
 
 
 class MockUser:
@@ -78,6 +78,60 @@ def test_jwt_symmetric_flow(payload: dict[str, Any]) -> None:
     assert decoded["sub"] == payload["sub"]
     assert decoded["scopes"] == payload["scopes"]
     assert "exp" in decoded
+
+
+def test_jwt_hs512_and_wrong_secret_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "ALGORITHM", "HS512")
+    monkeypatch.setattr(
+        settings,
+        "SECRET_KEY",
+        "super-strong-hs512-secret-key-001-super-strong-hs512-secret-key-001",
+    )
+    token = Security.create_jwt({"sub": "user-hs512", "type": "access"})
+    decoded = Security.decode_jwt(token)
+    assert decoded["sub"] == "user-hs512"
+
+    monkeypatch.setattr(
+        settings,
+        "SECRET_KEY",
+        "completely-different-secret-key-002-completely-different-secret-key",
+    )
+    with pytest.raises(AuthError, match="Invalid token structure"):
+        Security.decode_jwt(token)
+
+
+def test_jwt_real_rsa_asymmetric_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    rsa = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
+    serialization = pytest.importorskip("cryptography.hazmat.primitives.serialization")
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode()
+    pub_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+    wrong_pub_pem = other_private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+
+    monkeypatch.setattr(settings, "ALGORITHM", "RS256")
+    monkeypatch.setattr(settings, "JWT_PRIVATE_KEY", priv_pem)
+    monkeypatch.setattr(settings, "JWT_PUBLIC_KEY", pub_pem)
+
+    token = Security.create_jwt({"sub": "rsa-user", "type": "access"})
+    decoded = Security.decode_jwt(token)
+    assert decoded["sub"] == "rsa-user"
+
+    monkeypatch.setattr(settings, "JWT_PUBLIC_KEY", wrong_pub_pem)
+    with pytest.raises(AuthError, match="Invalid token structure"):
+        Security.decode_jwt(token)
 
 
 def test_jwt_production_safety_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -166,6 +220,71 @@ async def test_base_auth_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.anyio
+async def test_base_auth_invalidate_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    auth_instance = MyAuth(user_schema=SampleUserModel, cache_prefix="inv_auth")
+    fetch_count = 0
+
+    async def counting_fetch(identity: str) -> Any:
+        nonlocal fetch_count
+        fetch_count += 1
+        return MockUser(uuid.uuid4(), is_active=True, is_superuser=False, scopes=["read:items"])
+
+    monkeypatch.setattr(auth_instance, "fetch_user", counting_fetch)
+    token = Security.create_jwt({"sub": "active_user", "type": "access"})
+    mock_request = MagicMock()
+
+    await auth_instance(mock_request, token=token)
+    await auth_instance(mock_request, token=token)
+    assert fetch_count == 1
+
+    await auth_instance.invalidate_cache("active_user")
+    await auth_instance(mock_request, token=token)
+    assert fetch_count == 2
+
+
+@pytest.mark.anyio
+async def test_base_auth_cached_inactive_user_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    cached_inactive = SampleUserModel(id=uuid.uuid4(), is_active=False, scopes=[])
+    token = Security.create_jwt({"sub": "inactive_user", "type": "access"})
+
+    auth_strict = MyAuth(user_schema=SampleUserModel, auto_error=True)
+    mock_cache = AsyncMock()
+    mock_cache.get.return_value = cached_inactive
+    monkeypatch.setattr(auth_strict, "cache", mock_cache)
+
+    with pytest.raises(AuthError, match="User inactive"):
+        await auth_strict(MagicMock(), token=token)
+
+    auth_optional = MyAuth(user_schema=SampleUserModel, auto_error=False)
+    monkeypatch.setattr(auth_optional, "cache", mock_cache)
+    assert await auth_optional(MagicMock(), token=token) is None
+
+
+@pytest.mark.anyio
+async def test_base_auth_cache_prefix_isolation() -> None:
+    customer_id = uuid.uuid4()
+    admin_id = uuid.uuid4()
+
+    class CustomerAuth(BaseAuth[SampleUserModel]):
+        async def fetch_user(self, identity: str) -> Any:
+            return SampleUserModel(id=customer_id, is_superuser=False, scopes=["orders:view"])
+
+    class AdminAuth(BaseAuth[SampleUserModel]):
+        async def fetch_user(self, identity: str) -> Any:
+            return SampleUserModel(id=admin_id, is_superuser=True, scopes=["admin:all"])
+
+    c_auth = CustomerAuth(user_schema=SampleUserModel, cache_prefix="customer_prefix")
+    a_auth = AdminAuth(user_schema=SampleUserModel, cache_prefix="admin_prefix")
+
+    token = Security.create_jwt({"sub": "shared_identity", "type": "access"})
+    c_user = await c_auth(MagicMock(), token=token)
+    a_user = await a_auth(MagicMock(), token=token)
+
+    assert c_user is not None and c_user.id == customer_id
+    assert a_user is not None and a_user.id == admin_id
+
+
+@pytest.mark.anyio
 async def test_base_auth_inactive_db_user(monkeypatch: pytest.MonkeyPatch) -> None:
     token = Security.create_jwt({"sub": "inactive_user", "type": "access"})
     auth_instance = MyAuth(user_schema=SampleUserModel)
@@ -181,13 +300,19 @@ async def test_base_auth_inactive_db_user(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.anyio
-async def test_base_auth_invalid_token_type() -> None:
-    token = Security.create_jwt({"sub": "active_user", "type": "refresh"})
+async def test_base_auth_invalid_token_type_and_empty_identity() -> None:
     auth_instance = MyAuth(user_schema=SampleUserModel)
     mock_request = MagicMock()
+
+    refresh_token = Security.create_jwt({"sub": "active_user", "type": "refresh"})
     with pytest.raises(AuthError) as exc_info:
-        await auth_instance(mock_request, token=token)
+        await auth_instance(mock_request, token=refresh_token)
     assert "Invalid token or token has expired." in str(exc_info.value)
+
+    empty_sub_token = Security.create_jwt({"sub": "", "type": "access"})
+    with pytest.raises(AuthError) as exc_info2:
+        await auth_instance(mock_request, token=empty_sub_token)
+    assert "Invalid token or token has expired." in str(exc_info2.value)
 
 
 @pytest.mark.anyio
@@ -381,10 +506,23 @@ async def test_base_permission_object_level() -> None:
     class DummyPermission(HasScopes):
         pass
 
+    class OwnerOnlyPermission(BasePermission):
+        async def has_permission(self, request: Any, user: Any) -> bool:
+            return user.is_active
+
+        async def has_object_permission(self, request: Any, user: Any, obj: Any) -> bool:
+            return getattr(obj, "owner_id", None) == user.id
+
     perm = DummyPermission("read:items")
     mock_request = MagicMock()
     user = MockUser(uuid.uuid4(), is_active=True, is_superuser=False, scopes={"read:items"})
     assert await perm.has_object_permission(mock_request, user, {}) is True
+
+    owner_perm = OwnerOnlyPermission()
+    owned_obj = MagicMock(owner_id=user.id)
+    foreign_obj = MagicMock(owner_id=uuid.uuid4())
+    assert await owner_perm.has_object_permission(mock_request, user, owned_obj) is True
+    assert await owner_perm.has_object_permission(mock_request, user, foreign_obj) is False
 
 
 @pytest.mark.anyio
@@ -447,6 +585,7 @@ async def test_base_auth_required_missing_token() -> None:
 
 
 @pytest.mark.anyio
-async def test_get_optional_user_stub_default() -> None:
-    result = await get_optional_user_stub()
-    assert result is None
+async def test_get_current_user_stub_raises_and_optional_returns_none() -> None:
+    with pytest.raises(NotImplementedError):
+        await get_current_user_stub()
+    assert await get_optional_user_stub() is None
