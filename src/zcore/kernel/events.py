@@ -58,9 +58,10 @@ class EventDispatcher:
     @staticmethod
     def _is_async_handler(handler: EventHandler) -> bool:
         """Determine whether a callable handler is a coroutine function or async callable object."""
-        return inspect.iscoroutinefunction(handler) or inspect.iscoroutinefunction(
-            getattr(handler, "__call__", None)
-        )
+        if inspect.iscoroutinefunction(handler):
+            return True
+        call_obj: Any = handler
+        return callable(call_obj) and inspect.iscoroutinefunction(call_obj.__call__)
 
     def subscribe(self, event_name: str, handler: EventHandler) -> None:
         """Register an event handler to listen for a specific event key.

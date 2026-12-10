@@ -143,8 +143,10 @@ class BaseAuth(Generic[T]):
             else:
                 ctx.set(field_name, value)
 
-        if "all_restricted_fields" not in field_names and hasattr(user_data, "all_restricted_fields"):
-            restricted_val = getattr(user_data, "all_restricted_fields")
+        if "all_restricted_fields" not in field_names and hasattr(
+            user_data, "all_restricted_fields"
+        ):
+            restricted_val = user_data.all_restricted_fields
             ctx.restricted_fields = frozenset(restricted_val) if restricted_val else frozenset()
 
         return cast(T | None, user_data)

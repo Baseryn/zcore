@@ -159,9 +159,7 @@ async def request_validation_exception_handler(
     )
 
 
-async def http_exception_handler(
-    request: Request, exc: StarletteHTTPException
-) -> Response:
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
     """Handle standard Starlette and FastAPI `HTTPException` instances.
 
     Args:
