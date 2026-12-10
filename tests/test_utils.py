@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from zcore.config import settings
 from zcore.exceptions.base import ValidationError
-from zcore.utils.helpers import json_dumps, json_loads, slugify
+from zcore.utils.helpers import SafeUrl, json_dumps, json_loads, slugify
 from zcore.utils.timezone import (
     ZDateTime,
     format_iso_with_app_timezone,
@@ -99,6 +99,19 @@ def test_custom_json_encoder_kwargs() -> None:
     assert deserialized == data
 
 
+def test_safe_url_pydantic_serialization() -> None:
+    class LinkModel(BaseModel):
+        homepage: SafeUrl
+
+    model = LinkModel(homepage="https://example.com/docs/zcore")
+    dumped_json = model.model_dump(mode="json")
+    assert isinstance(dumped_json["homepage"], str)
+    assert dumped_json["homepage"] == "https://example.com/docs/zcore"
+
+    dumped_raw = json_loads(json_dumps(model.model_dump()))
+    assert dumped_raw["homepage"] == "https://example.com/docs/zcore"
+
+
 @pytest.mark.parametrize(
     "text, expected_slug",
     [
@@ -107,14 +120,17 @@ def test_custom_json_encoder_kwargs() -> None:
         ("Some - text - here!", "some-text-here"),
         ("---leading-and-trailing---", "leading-and-trailing"),
         ("special#@$chars%^&", "specialchars"),
+        ("Order #12345 - Ready!", "order-12345-ready"),
+        ("🚀 Launch v2.0 🎉", "launch-v20"),
     ],
 )
 def test_slugify_logic(text: str, expected_slug: str) -> None:
     assert slugify(text) == expected_slug
 
 
-def test_slugify_unicode_persian() -> None:
-    assert slugify("بخش مقالات ZCore 2026!") == "بخش-مقالات-zcore-2026"
+def test_slugify_unicode_multilingual() -> None:
+    assert slugify("Café & Résumé ZCore 2026!") == "café-résumé-zcore-2026"
+    assert slugify("München Straße 42!") == "münchen-straße-42"
 
 
 @pytest.mark.parametrize("text", ["", "   ", " \n\t\r "])
@@ -233,18 +249,44 @@ def test_get_app_timezone_valid_and_cached(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(settings, "TIMEZONE", "UTC")
     assert get_app_timezone() == datetime.UTC
 
-    tehran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30), name="Asia/Tehran")
-    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tehran_tz)
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
     get_app_timezone.cache_clear()
-    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tehran")
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
     tz = get_app_timezone()
-    assert str(tz) == "Asia/Tehran"
+    assert str(tz) == "Asia/Tokyo"
 
     info_before = get_app_timezone.cache_info()
     cached_tz = get_app_timezone()
     info_after = get_app_timezone.cache_info()
     assert cached_tz is tz
     assert info_after.hits == info_before.hits + 1
+    get_app_timezone.cache_clear()
+
+
+def test_get_app_timezone_reacts_to_dynamic_settings_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    get_app_timezone.cache_clear()
+    tz_map = {
+        "Asia/Tokyo": datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo"),
+        "Europe/Berlin": datetime.timezone(datetime.timedelta(hours=1), name="Europe/Berlin"),
+    }
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tz_map[name])
+
+    monkeypatch.setattr(settings, "TIMEZONE", "UTC")
+    assert get_app_timezone() == datetime.UTC
+
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
+    assert str(get_app_timezone()) == "Asia/Tokyo"
+
+    monkeypatch.setattr(settings, "TIMEZONE", "Europe/Berlin")
+    assert str(get_app_timezone()) == "Europe/Berlin"
+
+    hits_before = get_app_timezone.cache_info().hits
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
+    assert str(get_app_timezone()) == "Asia/Tokyo"
+    assert get_app_timezone.cache_info().hits == hits_before + 1
     get_app_timezone.cache_clear()
 
 
@@ -260,39 +302,55 @@ def test_get_app_timezone_invalid_fallback_and_warning_log(monkeypatch: pytest.M
 
 
 def test_now_and_utc_now_timezone_awareness(monkeypatch: pytest.MonkeyPatch) -> None:
-    tehran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30), name="Asia/Tehran")
-    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tehran_tz)
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
     get_app_timezone.cache_clear()
-    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tehran")
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
     current_now = now()
     current_utc = utc_now()
 
     assert current_now.tzinfo is not None
-    assert str(current_now.tzinfo) == "Asia/Tehran"
+    assert str(current_now.tzinfo) == "Asia/Tokyo"
     assert current_utc.tzinfo == datetime.UTC
     get_app_timezone.cache_clear()
 
 
 def test_to_app_timezone_naive_and_aware(monkeypatch: pytest.MonkeyPatch) -> None:
-    tehran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30), name="Asia/Tehran")
-    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tehran_tz)
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
     get_app_timezone.cache_clear()
-    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tehran")
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
 
     assert to_app_timezone(None) is None
 
     naive_dt = datetime.datetime(2026, 7, 2, 10, 0, 0)
     converted_naive = to_app_timezone(naive_dt)
     assert converted_naive is not None
-    assert str(converted_naive.tzinfo) == "Asia/Tehran"
-    assert converted_naive.hour == 13
-    assert converted_naive.minute == 30
+    assert str(converted_naive.tzinfo) == "Asia/Tokyo"
+    assert converted_naive.hour == 19
+    assert converted_naive.minute == 0
 
     aware_dt = datetime.datetime(2026, 7, 2, 10, 0, 0, tzinfo=datetime.UTC)
     converted_aware = to_app_timezone(aware_dt)
     assert converted_aware is not None
-    assert str(converted_aware.tzinfo) == "Asia/Tehran"
+    assert str(converted_aware.tzinfo) == "Asia/Tokyo"
     assert converted_aware == aware_dt
+    get_app_timezone.cache_clear()
+
+
+def test_to_app_timezone_between_non_utc_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
+    get_app_timezone.cache_clear()
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
+
+    source_tz = datetime.timezone(datetime.timedelta(hours=2))
+    source_dt = datetime.datetime(2026, 7, 2, 12, 0, 0, tzinfo=source_tz)
+    converted = to_app_timezone(source_dt)
+    assert converted is not None
+    assert str(converted.tzinfo) == "Asia/Tokyo"
+    assert converted.hour == 19
+    assert converted == source_dt
     get_app_timezone.cache_clear()
 
 
@@ -304,38 +362,54 @@ def test_format_iso_with_app_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
     utc_dt = datetime.datetime(2026, 7, 2, 10, 0, 0)
     assert format_iso_with_app_timezone(utc_dt) == "2026-07-02T10:00:00+00:00"
 
-    tehran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30), name="Asia/Tehran")
-    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tehran_tz)
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
     get_app_timezone.cache_clear()
-    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tehran")
-    assert format_iso_with_app_timezone(utc_dt) == "2026-07-02T13:30:00+03:30"
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
+    assert format_iso_with_app_timezone(utc_dt) == "2026-07-02T19:00:00+09:00"
     get_app_timezone.cache_clear()
 
 
 def test_zdatetime_pydantic_field_serialization(monkeypatch: pytest.MonkeyPatch) -> None:
-    tehran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30), name="Asia/Tehran")
-    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tehran_tz)
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
     get_app_timezone.cache_clear()
-    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tehran")
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
 
     class EventSchema(BaseModel):
         created_at: ZDateTime
 
     event = EventSchema(created_at=datetime.datetime(2026, 7, 2, 10, 0, 0))
     serialized_dict = event.model_dump(mode="json")
-    assert serialized_dict["created_at"] == "2026-07-02T13:30:00+03:30"
+    assert serialized_dict["created_at"] == "2026-07-02T19:00:00+09:00"
     get_app_timezone.cache_clear()
+
+
+def test_zdatetime_optional_none_and_python_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    get_app_timezone.cache_clear()
+    monkeypatch.setattr(settings, "TIMEZONE", "UTC")
+
+    class NullableEventSchema(BaseModel):
+        occurred_at: ZDateTime | None = None
+
+    empty_event = NullableEventSchema()
+    assert empty_event.model_dump(mode="json")["occurred_at"] is None
+
+    dt = datetime.datetime(2026, 7, 2, 10, 0, 0)
+    event = NullableEventSchema(occurred_at=dt)
+    assert event.model_dump(mode="python")["occurred_at"] == dt
+    assert event.model_dump(mode="json")["occurred_at"] == "2026-07-02T10:00:00+00:00"
 
 
 def test_custom_json_encoder_auto_convert_timezone_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
-    tehran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30), name="Asia/Tehran")
-    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tehran_tz)
+    tokyo_tz = datetime.timezone(datetime.timedelta(hours=9), name="Asia/Tokyo")
+    monkeypatch.setattr("zoneinfo.ZoneInfo", lambda name: tokyo_tz)
     get_app_timezone.cache_clear()
     dt = datetime.datetime(2026, 7, 2, 10, 0, 0)
 
-    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tehran")
+    monkeypatch.setattr(settings, "TIMEZONE", "Asia/Tokyo")
     monkeypatch.setattr(settings, "AUTO_CONVERT_TIMEZONE", True)
-    assert json_loads(json_dumps(dt)) == "2026-07-02T13:30:00+03:30"
+    assert json_loads(json_dumps(dt)) == "2026-07-02T19:00:00+09:00"
 
     monkeypatch.setattr(settings, "AUTO_CONVERT_TIMEZONE", False)
     assert json_loads(json_dumps(dt)) == "2026-07-02T10:00:00"

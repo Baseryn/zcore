@@ -3,6 +3,7 @@ import sys
 import tempfile
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
 from zcore.config import (
     DatabaseSettings,
@@ -99,6 +100,31 @@ def test_settings_custom_env_file(monkeypatch: pytest.MonkeyPatch) -> None:
         os.unlink(temp_filename)
 
 
+def test_settings_dynamic_env_file_after_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        tempfile.NamedTemporaryFile(mode="w", delete=False) as fa,
+        tempfile.NamedTemporaryFile(mode="w", delete=False) as fb,
+    ):
+        fa.write("SECRET_KEY=env-a-secret\nPROJECT_NAME=EnvAApp\n")
+        fb.write("SECRET_KEY=env-b-secret\nPROJECT_NAME=EnvBApp\n")
+        file_a = fa.name
+        file_b = fb.name
+
+    try:
+        monkeypatch.setenv("ENV_FILE", file_a)
+        container._singletons.clear()
+        s_from_env = Settings()
+        assert s_from_env.SECRET_KEY == "env-a-secret"
+        assert s_from_env.PROJECT_NAME == "EnvAApp"
+
+        s_explicit = Settings(_env_file=file_b)
+        assert s_explicit.SECRET_KEY == "env-b-secret"
+        assert s_explicit.PROJECT_NAME == "EnvBApp"
+    finally:
+        os.unlink(file_a)
+        os.unlink(file_b)
+
+
 def test_settings_subclass_di_registration() -> None:
     container._singletons.clear()
 
@@ -112,6 +138,20 @@ def test_settings_subclass_di_registration() -> None:
     assert resolved_parent is custom_inst
     assert resolved_child is custom_inst
     assert resolved_parent.CUSTOM_FIELD == "custom_value"
+
+
+def test_get_settings_subclass_after_base_registered() -> None:
+    container._singletons.clear()
+
+    class ExtendedSettings(Settings):
+        FEATURE_FLAG: bool = True
+
+    base_inst = get_settings(Settings)
+    ext_inst = get_settings(ExtendedSettings)
+    assert isinstance(ext_inst, ExtendedSettings)
+    assert ext_inst is not base_inst
+    assert ext_inst.FEATURE_FLAG is True
+    assert container.resolve(Settings) is ext_inst
 
 
 def test_settings_get_settings_fallback() -> None:
@@ -128,12 +168,32 @@ def test_settings_proxy_missing_attribute() -> None:
         _ = settings.NON_EXISTING_DATABASE_PORT
 
 
+def test_settings_proxy_setattr_delattr_and_repr() -> None:
+    container._singletons.clear()
+    inst = Settings(PROJECT_NAME="ProxyMutationApp", DEBUG=True)
+    initialize_settings(inst)
+
+    settings.DEBUG = False
+    assert inst.DEBUG is False
+    assert settings.DEBUG is False
+    assert repr(settings) == repr(inst)
+
+    del settings.DEBUG
+    assert "DEBUG" not in inst.__dict__
+
+
 def test_settings_proxy_lazy_evaluation() -> None:
     container._singletons.clear()
     assert settings.SECRET_KEY == "zcore-insecure-fallback-secret-key-must-be-changed"
     new_inst = Settings(SECRET_KEY="lazy-evaluated-new-secret")
     initialize_settings(new_inst)
     assert settings.SECRET_KEY == "lazy-evaluated-new-secret"
+
+
+def test_settings_invalid_env_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POOL_SIZE", "not_an_int")
+    with pytest.raises(PydanticValidationError):
+        Settings()
 
 
 def test_database_settings_model_defaults_and_custom() -> None:
@@ -235,14 +295,33 @@ def test_settings_sync_validator_database_bidirectional() -> None:
     assert settings_from_nested.POOL_SIZE == 12
     assert settings_from_nested.MAX_OVERFLOW == 24
 
+    settings_explicit_both = Settings(
+        DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5432/flat",
+        DATABASE=DatabaseSettings(url="mysql+aiomysql://root:root@localhost:3306/nested"),
+    )
+    assert (
+        settings_explicit_both.DATABASE_URL
+        == "postgresql+asyncpg://postgres:postgres@localhost:5432/flat"
+    )
+    assert (
+        settings_explicit_both.DATABASE.url == "mysql+aiomysql://root:root@localhost:3306/nested"
+    )
+
 
 def test_settings_sync_validator_logging_bidirectional() -> None:
     settings_from_flat = Settings(LOG_LEVEL="DEBUG", LOG_SQL_QUERIES=True)
     assert settings_from_flat.LOGGING.level == "DEBUG"
     assert settings_from_flat.LOGGING.log_sql_queries is True
 
-    settings_from_nested = Settings(LOGGING=LoggingSettings(level="ERROR", log_sql_queries=False))
+    settings_override_false = Settings(
+        LOG_SQL_QUERIES=False,
+        LOGGING=LoggingSettings(log_sql_queries=True),
+    )
+    assert settings_override_false.LOGGING.log_sql_queries is False
+
+    settings_from_nested = Settings(LOGGING=LoggingSettings(level="ERROR", log_sql_queries=True))
     assert settings_from_nested.LOG_LEVEL == "ERROR"
+    assert settings_from_nested.LOG_SQL_QUERIES is True
 
 
 def test_timezone_settings_defaults() -> None:
@@ -251,8 +330,8 @@ def test_timezone_settings_defaults() -> None:
     assert default_settings.AUTO_CONVERT_TIMEZONE is True
 
     custom_settings = Settings(
-        TIMEZONE="Asia/Tehran",
+        TIMEZONE="Europe/Berlin",
         AUTO_CONVERT_TIMEZONE=False,
     )
-    assert custom_settings.TIMEZONE == "Asia/Tehran"
+    assert custom_settings.TIMEZONE == "Europe/Berlin"
     assert custom_settings.AUTO_CONVERT_TIMEZONE is False
