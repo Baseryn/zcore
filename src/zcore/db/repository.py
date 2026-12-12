@@ -8,7 +8,7 @@ and full soft-delete lifecycles.
 """
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from pydantic import BaseModel
 from sqlalchemy import Select, and_, delete, func, insert, inspect, select, tuple_, update
@@ -17,7 +17,12 @@ from sqlalchemy.orm import load_only
 from sqlalchemy.orm.interfaces import ExecutableOption
 
 from zcore.context.context import ctx
-from zcore.db.pagination import CursorPagination, CursorParams, PageNumberPagination
+from zcore.db.pagination import (
+    BasePagination,
+    CursorPagination,
+    CursorParams,
+    PageNumberPagination,
+)
 from zcore.db.setup import Base
 from zcore.db.utils import coerce_column_value, get_orm_attr_key, is_field_restricted
 from zcore.utils.timezone import utc_now
@@ -50,6 +55,46 @@ class AbstractRepository(Generic[ModelType]):
     pk_names: tuple[str, ...]
     is_composite_pk: bool
     _cursor_field: str | None = None
+
+    async def get_by_pk(
+        self,
+        target: ModelType | Any,
+        fields: list[Any] | None = None,
+        options: list[ExecutableOption] | None = None,
+        include_deleted: bool = False,
+    ) -> ModelType | None:
+        """Fetch a single record by its single or composite primary key target.
+
+        Args:
+            target: Model instance, scalar key, tuple/list of composite key values,
+                or mapping of key fields to values.
+            fields: Specific entity fields to selectively load. Defaults to None.
+            options: Additional SQLAlchemy executable options. Defaults to None.
+            include_deleted: If True, bypasses `scope_query` (e.g. soft-delete filtering)
+                during lookup. Defaults to False.
+
+        Returns:
+            The retrieved model instance, or None if no matching record is found.
+        """
+        raise NotImplementedError
+
+    async def get_by_ids(
+        self,
+        ids: Sequence[Any],
+        fields: list[Any] | None = None,
+        options: list[ExecutableOption] | None = None,
+    ) -> Sequence[ModelType]:
+        """Fetch a sequence of records matching a sequence of primary keys.
+
+        Args:
+            ids: A sequence of scalar primary keys or composite key tuples/mappings.
+            fields: Specific entity fields to selectively load. Defaults to None.
+            options: Additional SQLAlchemy executable options. Defaults to None.
+
+        Returns:
+            A sequence of retrieved database model instances.
+        """
+        raise NotImplementedError
 
     @property
     def pk(self) -> Any:
@@ -124,6 +169,7 @@ class AbstractRepository(Generic[ModelType]):
 
     def _get_dialect(self) -> Any:
         """Resolve the active SQLAlchemy dialect bound to the current session."""
+        bind: Any
         try:
             bind = self.db.get_bind()
         except Exception:
@@ -453,7 +499,7 @@ class ReadRepositoryMixin(AbstractRepository[ModelType]):
             result = await self.db.execute(query)
             return result.unique().scalars().all()
 
-        paginator = (
+        paginator: BasePagination[ModelType] = (
             CursorPagination(
                 cursor_field=getattr(pagination, "cursor_field", None) or self.cursor_field,
                 order=getattr(pagination, "order", None) or "desc",
@@ -544,14 +590,14 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
                 for r in records:
                     await self.db.refresh(r)
             return records
-        else:
-            records = [self.model(**p) for p in payloads]
-            self.db.add_all(records)
-            await self.db.flush()
-            if refresh:
-                for r in records:
-                    await self.db.refresh(r)
-            return records
+
+        records = [self.model(**p) for p in payloads]
+        self.db.add_all(records)
+        await self.db.flush()
+        if refresh:
+            for r in records:
+                await self.db.refresh(r)
+        return records
 
     async def update(
         self,
@@ -575,9 +621,10 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            record = await self.get_by_pk(target)
-            if not record:
+            found_record = await self.get_by_pk(target)
+            if not found_record:
                 return None
+            record = found_record
 
         update_data = self._filter_unrestricted_data(schema, partial)
         update_data.update(extra_data)
@@ -658,12 +705,13 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            record = await self.get_by_pk(target, include_deleted=force)
-            if not record:
+            found_record = await self.get_by_pk(target, include_deleted=force)
+            if not found_record:
                 return None
+            record = found_record
 
         if not force and self._supports_soft_delete():
-            record.soft_delete()
+            cast(Any, record).soft_delete()
             await self.db.flush()
             await self.db.refresh(record)
             return record
@@ -704,50 +752,53 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
             effective_condition = ids_condition
 
         if not force and self._supports_soft_delete():
+            model_sd = cast(Any, self.model)
             supports_update_returning = bool(getattr(dialect, "update_returning", False))
             deletion_time = utc_now()
-            stmt = (
+            soft_stmt = (
                 update(self.model)
-                .where(effective_condition, self.model.deleted_at.is_(None))
+                .where(effective_condition, model_sd.deleted_at.is_(None))
                 .values(deleted_at=deletion_time)
             )
 
             if supports_update_returning:
-                stmt = stmt.returning(self.model).execution_options(populate_existing=True)
-                result = await self.db.execute(stmt)
+                soft_ret_stmt = soft_stmt.returning(self.model).execution_options(
+                    populate_existing=True
+                )
+                soft_ret_res = await self.db.execute(soft_ret_stmt)
                 await self.db.flush()
-                return list(result.scalars().all())
+                return list(soft_ret_res.scalars().all())
 
-            await self.db.execute(stmt)
+            await self.db.execute(soft_stmt)
             await self.db.flush()
-            query = (
+            soft_fb_query = (
                 select(self.model)
                 .where(effective_condition)
                 .execution_options(populate_existing=True)
             )
-            res = await self.db.execute(query)
-            return list(res.scalars().all())
+            soft_fb_res = await self.db.execute(soft_fb_query)
+            return list(soft_fb_res.scalars().all())
 
         if supports_returning:
-            stmt = delete(self.model).where(effective_condition).returning(self.model)
-            result = await self.db.scalars(stmt)
+            del_ret_stmt = delete(self.model).where(effective_condition).returning(self.model)
+            del_ret_scalars = await self.db.scalars(del_ret_stmt)
             await self.db.flush()
-            records = list(result.all())
-            for record in records:
+            deleted_records = list(del_ret_scalars.all())
+            for record in deleted_records:
                 if record in self.db:
                     self.db.expunge(record)
-            return records
-        else:
-            query = select(self.model).where(effective_condition)
-            records_res = await self.db.execute(query)
-            records = list(records_res.scalars().all())
-            if records:
-                stmt = delete(self.model).where(effective_condition)
-                await self.db.execute(stmt)
-                await self.db.flush()
-                for record in records:
-                    self.db.expunge(record)
-            return records
+            return deleted_records
+
+        del_sel_query = select(self.model).where(effective_condition)
+        del_sel_res = await self.db.execute(del_sel_query)
+        hard_records = list(del_sel_res.scalars().all())
+        if hard_records:
+            del_stmt = delete(self.model).where(effective_condition)
+            await self.db.execute(del_stmt)
+            await self.db.flush()
+            for record in hard_records:
+                self.db.expunge(record)
+        return hard_records
 
     async def restore(self, target: ModelType | Any) -> ModelType | None:
         """Restore a previously soft-deleted record supporting single and composite entities.
@@ -765,14 +816,16 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if isinstance(target, self.model):
             record = target
         else:
-            record = await self.get_by_pk(target, include_deleted=True)
-            if not record:
+            found_record = await self.get_by_pk(target, include_deleted=True)
+            if not found_record:
                 return None
+            record = found_record
 
-        if not record.is_deleted:
+        record_sd = cast(Any, record)
+        if not record_sd.is_deleted:
             return None
 
-        record.restore()
+        record_sd.restore()
         await self.db.flush()
         await self.db.refresh(record)
         return record
@@ -789,23 +842,24 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         if not ids or not self._supports_soft_delete():
             return []
 
+        model_sd = cast(Any, self.model)
         dialect = self._get_dialect()
         supports_update_returning = bool(getattr(dialect, "update_returning", False))
         ids_condition = self._build_ids_condition(ids)
 
         if supports_update_returning:
-            stmt = (
+            restore_ret_stmt = (
                 update(self.model)
-                .where(ids_condition, self.model.deleted_at.is_not(None))
+                .where(ids_condition, model_sd.deleted_at.is_not(None))
                 .values(deleted_at=None)
                 .returning(self.model)
                 .execution_options(populate_existing=True)
             )
-            result = await self.db.execute(stmt)
+            restore_ret_res = await self.db.execute(restore_ret_stmt)
             await self.db.flush()
-            return list(result.scalars().all())
+            return list(restore_ret_res.scalars().all())
 
-        pk_query = select(*self.pks).where(ids_condition, self.model.deleted_at.is_not(None))
+        pk_query = select(*self.pks).where(ids_condition, model_sd.deleted_at.is_not(None))
         pk_rows = (await self.db.execute(pk_query)).all()
         if not pk_rows:
             return []
@@ -814,12 +868,14 @@ class WriteRepositoryMixin(Generic[ModelType], AbstractRepository[ModelType]):
         )
         target_condition = self._build_ids_condition(target_pks)
 
-        stmt = update(self.model).where(target_condition).values(deleted_at=None)
-        await self.db.execute(stmt)
+        restore_fb_stmt = update(self.model).where(target_condition).values(deleted_at=None)
+        await self.db.execute(restore_fb_stmt)
         await self.db.flush()
-        query = select(self.model).where(target_condition).execution_options(populate_existing=True)
-        res = await self.db.execute(query)
-        return list(res.scalars().all())
+        restore_fb_query = (
+            select(self.model).where(target_condition).execution_options(populate_existing=True)
+        )
+        restore_fb_res = await self.db.execute(restore_fb_query)
+        return list(restore_fb_res.scalars().all())
 
 
 class SearchRepositoryMixin(AbstractRepository[ModelType]):
@@ -864,6 +920,7 @@ class SearchRepositoryMixin(AbstractRepository[ModelType]):
             result = await self.db.execute(query)
             return result.unique().scalars().all()
 
+        paginator: BasePagination[ModelType]
         if isinstance(pagination, CursorParams):
             if pagination.cursor_field:
                 sort_field: str | None = pagination.cursor_field

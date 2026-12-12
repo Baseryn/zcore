@@ -141,12 +141,3 @@ warn_unused_ignores = false
 no_implicit_optional = true
 plugins = ["pydantic.mypy"]
 exclude = ["tests/", "example/"]
-
-[[tool.mypy.overrides]]
-module = [
-    "zcore.web.base_router",
-    "zcore.testing.fixtures",
-    "zcore.db.repository",
-    "zcore.exceptions.handlers",
-]
-ignore_errors = true

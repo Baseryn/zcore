@@ -15,7 +15,17 @@ import types
 import uuid
 from collections.abc import Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, Generic, TypeVar, Union, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Generic,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 
 from fastapi import APIRouter, Depends, status
 from fastapi.params import Depends as DependsClass
@@ -152,12 +162,30 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 register_model_aliases(self.model, schema_aliases)
 
         self.router = APIRouter(
-            prefix=self.prefix, tags=self.tags or [], route_class=self.route_class
+            prefix=self.prefix,
+            tags=cast(Any, self.tags or []),
+            route_class=self.route_class,
         )
         self.exclude = self.exclude or set()
         self._validate_schema_configurations()
         self._register_routes()
         self._bind_router_sorting_hooks()
+
+    def _resolve_int_setting(self, configured: int | None, setting_name: str, fallback: int) -> int:
+        """Resolve an integer pagination boundary from router overrides or active settings."""
+        raw_val = (
+            configured if configured is not None else getattr(settings, setting_name, fallback)
+        )
+        return int(raw_val) if raw_val is not None else fallback
+
+    def _build_response_model(self, schema: type[BaseModel] | None, *, many: bool = False) -> Any:
+        """Construct a ResponseWrapper generic response model cleanly for FastAPI routes."""
+        if schema is None:
+            return ResponseWrapper
+        wrapper_cls: Any = ResponseWrapper
+        list_cls: Any = list
+        inner: Any = list_cls[schema] if many else schema
+        return wrapper_cls[inner]
 
     def _bind_router_sorting_hooks(self) -> None:
         """Bind hooks to auto-sort routes whenever new endpoints are registered."""
@@ -183,10 +211,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         Returns:
             The resolved Python type class for the first primary key column.
         """
-        if getattr(self, "pk_type", None) is not None:
-            if isinstance(self.pk_type, tuple):
-                return self.pk_type[0]
-            return self.pk_type
+        explicit_pk_type = self.pk_type
+        if explicit_pk_type is not None:
+            if isinstance(explicit_pk_type, tuple):
+                return explicit_pk_type[0]
+            return explicit_pk_type
 
         if getattr(self, "model", None) is not None:
             try:
@@ -207,7 +236,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         Returns:
             A list of tuples mapping each primary key ORM attribute key to its Python type.
         """
-        explicit_pk_type = getattr(self, "pk_type", None)
+        explicit_pk_type = self.pk_type
 
         if getattr(self, "model", None) is not None:
             try:
@@ -372,19 +401,20 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         Raises:
             ValueError: If an active endpoint lacks required schema configurations.
         """
-        if RouteKey.POST not in self.exclude and self.create_schema is None:
+        excluded = self.exclude or set()
+        if RouteKey.POST not in excluded and self.create_schema is None:
             raise ValueError(
                 f"POST route is enabled in '{self.__class__.__name__}', but 'create_schema' is None."
             )
         if (
-            RouteKey.UPDATE not in self.exclude or RouteKey.PATCH not in self.exclude
+            RouteKey.UPDATE not in excluded or RouteKey.PATCH not in excluded
         ) and self.update_schema is None:
             raise ValueError(
                 f"UPDATE/PATCH route is enabled in '{self.__class__.__name__}', but 'update_schema' is None."
             )
 
         if not getattr(self, "model", None):
-            active_standard_routes = set(RouteKey) - (self.exclude or set())
+            active_standard_routes = set(RouteKey) - excluded
             if active_standard_routes:
                 raise ValueError(
                     f"Model class must be defined in '{self.__class__.__name__}' to resolve route actions."
@@ -773,10 +803,12 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
             service_dependency: FastAPI Depends wrapper resolving the domain service.
             name_suffix: Unique suffix appended to endpoint function names for OpenAPI safety.
         """
+        excluded = self.exclude or set()
         pk_path = self._get_pk_path(path_specs)
         path_params, query_params = self._make_pk_parameters(path_specs, optional_specs=query_specs)
+        single_response_model = self._build_response_model(self.schema_out)
 
-        if RouteKey.GET not in self.exclude:
+        if RouteKey.GET not in excluded:
 
             async def _get_endpoint(
                 service_inst: BaseService = service_dependency,
@@ -806,13 +838,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 methods=["GET"],
                 dependencies=self._get_route_dependencies(RouteKey.GET),
                 status_code=status.HTTP_200_OK,
-                response_model=ResponseWrapper[self.schema_out]
-                if self.schema_out
-                else ResponseWrapper,
+                response_model=single_response_model,
                 openapi_extra={"action": "view"},
             )
 
-        if RouteKey.UPDATE not in self.exclude:
+        if RouteKey.UPDATE not in excluded:
             u_schema = self.update_schema
 
             async def _update_endpoint(
@@ -849,13 +879,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 methods=["PUT"],
                 dependencies=self._get_route_dependencies(RouteKey.UPDATE),
                 status_code=status.HTTP_200_OK,
-                response_model=ResponseWrapper[self.schema_out]
-                if self.schema_out
-                else ResponseWrapper,
+                response_model=single_response_model,
                 openapi_extra={"action": "update"},
             )
 
-        if RouteKey.PATCH not in self.exclude:
+        if RouteKey.PATCH not in excluded:
             u_schema = self.update_schema
 
             async def _patch_endpoint(
@@ -892,13 +920,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 methods=["PATCH"],
                 dependencies=self._get_route_dependencies(RouteKey.PATCH),
                 status_code=status.HTTP_200_OK,
-                response_model=ResponseWrapper[self.schema_out]
-                if self.schema_out
-                else ResponseWrapper,
+                response_model=single_response_model,
                 openapi_extra={"action": "update"},
             )
 
-        if RouteKey.DELETE not in self.exclude:
+        if RouteKey.DELETE not in excluded:
 
             async def _delete_endpoint(
                 force: bool = False,
@@ -941,12 +967,15 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
 
     def _register_routes(self) -> None:
         """Dynamically generate and bind endpoints to the APIRouter."""
+        excluded = self.exclude or set()
         service_callable = self.service
         service_dependency = Depends(Injector(service_callable))
         pk_specs = self._resolve_pk_specs()
         partition_keys = self._get_partition_keys()
+        single_response_model = self._build_response_model(self.schema_out)
+        list_response_model = self._build_response_model(self.schema_out, many=True)
 
-        if RouteKey.SCHEMA not in self.exclude:
+        if RouteKey.SCHEMA not in excluded:
 
             async def _schema_endpoint(
                 action: str | None = None,
@@ -962,14 +991,31 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 response_model=ResponseWrapper,
             )
 
-        if RouteKey.POST not in self.exclude:
+        if RouteKey.POST not in excluded:
             c_schema = self.create_schema
 
             async def _create_endpoint(
-                data_in: c_schema,
+                data_in: Any,
                 service_inst: BaseService = service_dependency,
             ) -> ResponseWrapper:
                 return await self.create_endpoint(data_in, service_inst)
+
+            _create_endpoint.__signature__ = py_inspect.Signature(  # type: ignore[attr-defined]
+                parameters=[
+                    py_inspect.Parameter(
+                        name="data_in",
+                        kind=py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        annotation=c_schema,
+                    ),
+                    py_inspect.Parameter(
+                        name="service_inst",
+                        kind=py_inspect.Parameter.KEYWORD_ONLY,
+                        default=service_dependency,
+                        annotation=BaseService,
+                    ),
+                ],
+                return_annotation=ResponseWrapper,
+            )
 
             self.router.add_api_route(
                 path="/",
@@ -977,9 +1023,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 methods=["POST"],
                 dependencies=self._get_route_dependencies(RouteKey.POST),
                 status_code=status.HTTP_201_CREATED,
-                response_model=ResponseWrapper[self.schema_out]
-                if self.schema_out
-                else ResponseWrapper,
+                response_model=single_response_model,
                 openapi_extra={"action": "create"},
             )
 
@@ -1004,35 +1048,57 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 name_suffix="_composite",
             )
 
-        if RouteKey.GET_ALL not in self.exclude:
+        if RouteKey.GET_ALL not in excluded:
+            get_all_handler: Any
             if self.pagination_class:
                 params_class = self.pagination_class.params_class
 
-                async def _get_all_endpoint(
-                    params: params_class = Depends(),
+                async def _get_all_paginated_endpoint(
+                    params: Any = Depends(),
                     service_inst: BaseService = service_dependency,
                 ) -> ResponseWrapper:
                     return await self.get_all_endpoint(service_inst, params)
+
+                _get_all_paginated_endpoint.__name__ = "_get_all_endpoint"
+                _get_all_paginated_endpoint.__signature__ = py_inspect.Signature(  # type: ignore[attr-defined]
+                    parameters=[
+                        py_inspect.Parameter(
+                            name="params",
+                            kind=py_inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            default=Depends(),
+                            annotation=params_class,
+                        ),
+                        py_inspect.Parameter(
+                            name="service_inst",
+                            kind=py_inspect.Parameter.KEYWORD_ONLY,
+                            default=service_dependency,
+                            annotation=BaseService,
+                        ),
+                    ],
+                    return_annotation=ResponseWrapper,
+                )
+                get_all_handler = _get_all_paginated_endpoint
             else:
 
-                async def _get_all_endpoint(
+                async def _get_all_plain_endpoint(
                     service_inst: BaseService = service_dependency,
                 ) -> ResponseWrapper:
                     return await self.get_all_endpoint(service_inst)
 
+                _get_all_plain_endpoint.__name__ = "_get_all_endpoint"
+                get_all_handler = _get_all_plain_endpoint
+
             self.router.add_api_route(
                 path="/",
-                endpoint=_get_all_endpoint,
+                endpoint=get_all_handler,
                 methods=["GET"],
                 dependencies=self._get_route_dependencies(RouteKey.GET_ALL),
                 status_code=status.HTTP_200_OK,
-                response_model=ResponseWrapper[list[self.schema_out]]
-                if self.schema_out
-                else ResponseWrapper,
+                response_model=list_response_model,
                 openapi_extra={"action": "listview"},
             )
 
-        if RouteKey.SEARCH not in self.exclude:
+        if RouteKey.SEARCH not in excluded:
 
             async def _search_endpoint(
                 search_in: SearchRequest,
@@ -1046,13 +1112,11 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 methods=["POST"],
                 dependencies=self._get_route_dependencies(RouteKey.SEARCH),
                 status_code=status.HTTP_200_OK,
-                response_model=ResponseWrapper[list[self.schema_out]]
-                if self.schema_out
-                else ResponseWrapper,
+                response_model=list_response_model,
                 openapi_extra={"action": "listview"},
             )
 
-        if RouteKey.LOOKUP not in self.exclude and self.lookup_schema is not None:
+        if RouteKey.LOOKUP not in excluded and self.lookup_schema is not None:
 
             async def _lookup_endpoint(
                 search_in: SearchRequest,
@@ -1066,7 +1130,7 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
                 methods=["POST"],
                 dependencies=self._get_route_dependencies(RouteKey.LOOKUP),
                 status_code=status.HTTP_200_OK,
-                response_model=ResponseWrapper[list[self.lookup_schema]],
+                response_model=self._build_response_model(self.lookup_schema, many=True),
                 openapi_extra={"action": "lookup"},
             )
 
@@ -1326,14 +1390,13 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         from zcore.db.pagination import PaginatedResult
 
         if pagination is not None:
-            default_size = self.default_page_size or getattr(
-                settings, "PAGINATION_DEFAULT_SIZE", 20
+            default_size = self._resolve_int_setting(
+                self.default_page_size, "PAGINATION_DEFAULT_SIZE", 20
             )
-            max_size = self.max_page_size or getattr(settings, "PAGINATION_MAX_SIZE", 100)
+            max_size = self._resolve_int_setting(self.max_page_size, "PAGINATION_MAX_SIZE", 100)
             raw_size = getattr(pagination, "size", None)
-            effective_size = min(
-                max(raw_size if raw_size is not None else default_size, 1), max_size
-            )
+            size_val = int(raw_size) if raw_size is not None else default_size
+            effective_size = min(max(size_val, 1), max_size)
             pagination.size = effective_size
             pagination._max_size = max_size
 
@@ -1356,8 +1419,10 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         """
         from zcore.db.pagination import PaginatedResult
 
-        default_size = self.default_page_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = self.max_page_size or getattr(settings, "PAGINATION_MAX_SIZE", 100)
+        default_size = self._resolve_int_setting(
+            self.default_page_size, "PAGINATION_DEFAULT_SIZE", 20
+        )
+        max_size = self._resolve_int_setting(self.max_page_size, "PAGINATION_MAX_SIZE", 100)
         pagination = self._build_search_pagination(
             search_in,
             default_size=default_size,
@@ -1387,12 +1452,14 @@ class BaseRouter(Generic[CreateSchemaType, UpdateSchemaType]):
         allowed_fields = self._get_effective_lookup_fields()
         self._validate_lookup_request(search_in, allowed_fields)
 
-        max_limit = (
-            self.max_lookup_size
-            or self.max_page_size
-            or getattr(settings, "PAGINATION_MAX_SIZE", 100)
+        max_limit = self._resolve_int_setting(
+            self.max_lookup_size or self.max_page_size,
+            "PAGINATION_MAX_SIZE",
+            100,
         )
-        default_limit = self.default_page_size or getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
+        default_limit = self._resolve_int_setting(
+            self.default_page_size, "PAGINATION_DEFAULT_SIZE", 20
+        )
 
         pagination = self._build_search_pagination(
             search_in,

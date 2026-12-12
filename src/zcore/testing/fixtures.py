@@ -8,9 +8,9 @@ configurations and custom engines or dependencies for vanilla FastAPI applicatio
 
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 from fastapi import FastAPI
 from sqlalchemy.engine import make_url
@@ -174,9 +174,10 @@ class TestDatabaseSandbox(ZTestFixture):
 
     async def setUp(self) -> None:
         """Switch `db_manager` to the isolated test database URL if needed."""
-        target_url = self.db_url or getattr(
+        raw_url = self.db_url or getattr(
             settings, "DATABASE_TEST_URL", "sqlite+aiosqlite:///zcore_test.db"
         )
+        target_url = str(raw_url) if raw_url else "sqlite+aiosqlite:///zcore_test.db"
         assert_safe_test_db_url(target_url, allow_non_test_db=self.allow_non_test_db)
 
         self._original_engine = getattr(db_manager, "_engine", None)
@@ -228,11 +229,12 @@ class DatabaseRollback(ZTestFixture):
             app: Target FastAPI application instance requiring dependency overrides.
         """
         self.engine = engine
-        self.db_dependency = (
-            [db_dependency]
-            if db_dependency and not isinstance(db_dependency, (list, tuple))
-            else list(db_dependency or [])
-        )
+        if isinstance(db_dependency, Sequence) and not isinstance(db_dependency, (str, bytes)):
+            self.db_dependency: list[Any] = list(db_dependency)
+        elif db_dependency is not None:
+            self.db_dependency = [db_dependency]
+        else:
+            self.db_dependency = []
         self.app = app
 
         self.connection: Any = None
@@ -250,39 +252,42 @@ class DatabaseRollback(ZTestFixture):
 
         self.connection = await target_engine.connect()
         self.transaction = await self.connection.begin()
-        self.session = AsyncSession(
+        active_session = AsyncSession(
             bind=self.connection,
             expire_on_commit=False,
             join_transaction_mode="create_savepoint",
         )
+        self.session = active_session
 
         scope_id = str(uuid.uuid4())
         self._scope_token = _current_scope_id.set(scope_id)
         self._instances_token = _scoped_instances.set({})
-        container.register_scoped_instance(AsyncSession, self.session)
+        container.register_scoped_instance(AsyncSession, active_session)
 
         @asynccontextmanager
         async def mock_session_manager() -> AsyncGenerator[AsyncSession, None]:
-            yield self.session
+            yield active_session
 
         if getattr(db_manager, "_session_factory", None) is not None and (
             getattr(db_manager, "_engine", None) is target_engine or not self.db_dependency
         ):
             self._original_session_method = db_manager.session
-            db_manager.session = mock_session_manager
+            db_manager.session = mock_session_manager  # type: ignore[method-assign]
 
         if self.app is not None and self.db_dependency:
             for dep in self.db_dependency:
-                self.app.dependency_overrides[dep] = lambda: self.session
+                self.app.dependency_overrides[cast(Callable[..., Any], dep)] = lambda: (
+                    active_session
+                )
 
     async def tearDown(self) -> None:
         """Revert transaction, close connections, and unregister session overrides."""
         if self.app is not None and self.db_dependency:
             for dep in self.db_dependency:
-                self.app.dependency_overrides.pop(dep, None)
+                self.app.dependency_overrides.pop(cast(Callable[..., Any], dep), None)
 
         if self._original_session_method:
-            db_manager.session = self._original_session_method
+            db_manager.session = self._original_session_method  # type: ignore[method-assign]
 
         if self._instances_token:
             _scoped_instances.reset(self._instances_token)

@@ -6,7 +6,7 @@ into the unified ZCore `ResponseWrapper` envelope with quiet, non-intrusive logg
 """
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from fastapi import FastAPI, Request, Response
@@ -308,16 +308,20 @@ def register_exception_handlers(
         include_unhandled_exceptions: Register catch-all handler for unhandled `Exception`. Defaults to True.
     """
     if include_app_exceptions:
-        app.add_exception_handler(AppException, app_exception_handler)
+        app.add_exception_handler(AppException, cast(Any, app_exception_handler))
 
     if include_validation_exceptions:
-        app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
+        app.add_exception_handler(
+            RequestValidationError, cast(Any, request_validation_exception_handler)
+        )
 
     if include_http_exceptions:
-        app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+        app.add_exception_handler(StarletteHTTPException, cast(Any, http_exception_handler))
 
     if include_response_validation_exceptions:
-        app.add_exception_handler(ResponseValidationError, response_validation_exception_handler)
+        app.add_exception_handler(
+            ResponseValidationError, cast(Any, response_validation_exception_handler)
+        )
 
     if include_unhandled_exceptions:
         app.add_exception_handler(Exception, unhandled_exception_handler)
