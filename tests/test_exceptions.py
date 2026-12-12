@@ -189,6 +189,24 @@ async def test_http_exception_handler() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [204, 304])
+async def test_http_exception_handler_bodyless_status_codes(status_code: int) -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/bodyless")
+    def trigger_bodyless() -> None:
+        raise HTTPException(status_code=status_code, headers={"X-Bodyless": "true"})
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/bodyless")
+        assert response.status_code == status_code
+        assert response.content == b""
+        assert response.headers["x-bodyless"] == "true"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("debug_state", [True, False])
 async def test_response_validation_exception_handler(debug_state: bool) -> None:
     app = FastAPI()

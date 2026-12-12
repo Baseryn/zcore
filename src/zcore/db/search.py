@@ -9,19 +9,18 @@ advanced boolean grouping and inverted filter operations.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Callable
-from datetime import date, datetime
 from typing import Any, Literal, TypeVar
 
-from pydantic import BaseModel, model_validator
-from sqlalchemy import String, and_, asc, cast, desc, inspect, not_, or_, select
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import String, and_, asc, cast, desc, inspect, not_, or_, select, tuple_
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.sql import Select
 
 from zcore.config import settings
 from zcore.context.context import ctx
 from zcore.db.setup import Base
+from zcore.db.utils import coerce_column_value, get_valid_column_keys, is_field_restricted
 from zcore.exceptions.base import ForbiddenError, ValidationError
 
 ModelType = TypeVar("ModelType", bound=Base)
@@ -30,12 +29,14 @@ ModelType = TypeVar("ModelType", bound=Base)
 class FilterItem(BaseModel):
     """Pydantic model representing a single, structured filtering condition.
 
-    Can model simple comparisons, case-sensitive/insensitive text matching, inverted operators,
-    or nested relational logical groups ('and', 'or', 'not').
+    Can model simple comparisons, composite tuple comparisons, case-sensitive/insensitive
+    text matching, inverted operators, or nested relational logical groups ('and', 'or', 'not').
 
     Attributes:
         field: The dotted path representation of the field to filter (e.g., "owner.email").
             Defaults to None.
+        fields: Ordered list of direct column names for composite tuple comparisons
+            (e.g., ["tenant_id", "id"]). Defaults to None.
         op: The logical comparison, negation, or grouping operator to evaluate.
         value: The parameter value used during evaluation. Defaults to None.
         items: Nested list of sub-filters to evaluate when the operator is 'or', 'and', or 'not'.
@@ -43,6 +44,7 @@ class FilterItem(BaseModel):
     """
 
     field: str | None = None
+    fields: list[str] | None = None
     op: Literal[
         "eq",
         "ne",
@@ -73,6 +75,14 @@ class FilterItem(BaseModel):
     value: Any | None = None
     items: list[FilterItem] | None = None
 
+    @model_validator(mode="after")
+    def _validate_field_targeting(self) -> FilterItem:
+        if self.field is not None and self.fields is not None:
+            raise ValueError("Cannot specify both 'field' and 'fields' on the same FilterItem.")
+        if self.fields is not None and len(self.fields) == 0:
+            raise ValueError("'fields' cannot be an empty list.")
+        return self
+
 
 class SortItem(BaseModel):
     """Pydantic model mapping explicit sorting configurations.
@@ -100,11 +110,11 @@ class SearchRequest(BaseModel):
         cursor: Keyset pagination indicator. Defaults to None.
     """
 
-    filters: list[FilterItem] | None = []
-    include: list[str] | None = []
-    sort: list[SortItem] | None = []
+    filters: list[FilterItem] | None = Field(default_factory=list)
+    include: list[str] | None = Field(default_factory=list)
+    sort: list[SortItem] | None = Field(default_factory=list)
     size: int | None = None
-    page: int = 1
+    page: int = Field(default=1, ge=1)
     cursor: str | None = None
 
     @model_validator(mode="after")
@@ -114,15 +124,8 @@ class SearchRequest(BaseModel):
                 "Cannot combine 'cursor' with 'page' > 1. Choose either keyset (cursor) or offset (page) pagination."
             )
 
-        default_size = getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
-        max_size = getattr(settings, "PAGINATION_MAX_SIZE", 100)
-
-        if self.size is None:
-            self.size = default_size
-        elif self.size < 1:
+        if self.size is not None and self.size < 1:
             self.size = 1
-        elif self.size > max_size:
-            self.size = max_size
 
         return self
 
@@ -179,19 +182,7 @@ class SearchEngine:
         Returns:
             True if the target path matches or falls within a restricted prefix, False otherwise.
         """
-        if not restricted_set:
-            return False
-
-        normalized_path = path.lower()
-        for restricted in restricted_set:
-            normalized_restricted = restricted.lower()
-
-            if normalized_path == normalized_restricted:
-                return True
-            if normalized_path.startswith(normalized_restricted + "."):
-                return True
-
-        return False
+        return is_field_restricted(path, self.model, restricted_set, action=ctx.get("action"))
 
     def _validate_request(self, search_in: SearchRequest) -> None:
         """Validate search inputs against depth limits and context security policies.
@@ -205,8 +196,9 @@ class SearchEngine:
                 does not exist on the target schemas.
         """
         restricted = set(ctx.restricted_fields)
-        valid_columns = {col.key for col in self.mapper.columns}
+        valid_columns = get_valid_column_keys(self.mapper)
         max_depth = self.max_depth
+        current_action = ctx.get("action")
 
         if search_in.include:
             for path in search_in.include:
@@ -222,16 +214,24 @@ class SearchEngine:
                     )
 
                 accumulated_path: list[str] = []
-                for part in parts:
+                current_model = self.model
+                for i, part in enumerate(parts):
                     accumulated_path.append(part)
                     current_path = ".".join(accumulated_path)
-                    if self._is_path_restricted(current_path, restricted):
+                    remaining_path = ".".join(parts[i:])
+                    if (
+                        self._is_path_restricted(current_path, restricted)
+                        or is_field_restricted(
+                            part, current_model, restricted, action=current_action
+                        )
+                        or is_field_restricted(
+                            remaining_path, current_model, restricted, action=current_action
+                        )
+                    ):
                         raise ForbiddenError(
                             message=f"Access to relation path '{current_path}' is restricted."
                         )
 
-                current_model = self.model
-                for part in parts:
                     rel = inspect(current_model).relationships.get(part)
                     if not rel:
                         raise ValidationError(message=f"Invalid include relation path: '{path}'")
@@ -270,19 +270,27 @@ class SearchEngine:
         """
         parts = field_path.split(".")
         current_model = self.model
+        current_action = ctx.get("action")
 
         accumulated_path: list[str] = []
         for i, part in enumerate(parts):
             accumulated_path.append(part)
             current_path = ".".join(accumulated_path)
+            remaining_path = ".".join(parts[i:])
 
-            if self._is_path_restricted(current_path, restricted):
+            if (
+                self._is_path_restricted(current_path, restricted)
+                or is_field_restricted(part, current_model, restricted, action=current_action)
+                or is_field_restricted(
+                    remaining_path, current_model, restricted, action=current_action
+                )
+            ):
                 raise ForbiddenError(
                     message=f"Filtering by restricted path '{current_path}' is forbidden."
                 )
 
             if i == len(parts) - 1:
-                valid_columns = {col.key for col in inspect(current_model).columns}
+                valid_columns = get_valid_column_keys(inspect(current_model))
                 if part not in valid_columns:
                     raise ValidationError(
                         message=f"Invalid filter field: '{part}' on {current_model.__name__}"
@@ -294,6 +302,35 @@ class SearchEngine:
                         message=f"Invalid filter relation: '{part}' on {current_model.__name__}"
                     )
                 current_model = rel.mapper.class_
+
+    def _validate_tuple_filter(self, f: FilterItem, restricted: set[str]) -> None:
+        """Validate a composite tuple filter item against model columns and security policies.
+
+        Args:
+            f: The FilterItem defining `fields` for tuple comparison.
+            restricted: Fields restricted in the active security context.
+
+        Raises:
+            ForbiddenError: If any field in the tuple is restricted.
+            ValidationError: If the operator is unsupported for tuple filters or if
+                any field path is invalid or spans across relationships.
+        """
+        if not f.fields:
+            return
+
+        allowed_tuple_ops = ("in", "not_in", "eq", "ne", "not")
+        if f.op not in allowed_tuple_ops:
+            raise ValidationError(
+                message=f"Operator '{f.op}' is not supported for composite 'fields' filters. "
+                f"Allowed operators are: {', '.join(allowed_tuple_ops)}."
+            )
+
+        for field_path in f.fields:
+            if "." in field_path:
+                raise ValidationError(
+                    message=f"Composite 'fields' filter only supports direct model columns, received: '{field_path}'."
+                )
+            self._validate_filter_field(field_path, restricted)
 
     def _validate_filters_recursive(
         self,
@@ -313,13 +350,26 @@ class SearchEngine:
             max_depth: The maximum allowable nesting depth.
 
         Raises:
-            ValidationError: If the query filter structure exceeds nesting thresholds.
+            ValidationError: If the query filter structure exceeds nesting thresholds
+                or logical operators omit required targets.
         """
         if current_depth > max_depth:
             raise ValidationError(message="Search query filter structure is too complex.")
 
         for f in filters:
-            if f.op in ("or", "and", "not"):
+            if f.op in ("or", "and"):
+                if not f.items:
+                    raise ValidationError(
+                        message=f"Logical operator '{f.op}' requires a non-empty 'items' list."
+                    )
+                self._validate_filters_recursive(
+                    f.items,
+                    valid_columns,
+                    restricted,
+                    current_depth + 1,
+                    max_depth,
+                )
+            elif f.op == "not":
                 if f.items:
                     self._validate_filters_recursive(
                         f.items,
@@ -328,11 +378,23 @@ class SearchEngine:
                         current_depth + 1,
                         max_depth,
                     )
+                elif f.fields:
+                    self._validate_tuple_filter(f, restricted)
                 elif f.field:
                     self._validate_filter_field(f.field, restricted)
+                else:
+                    raise ValidationError(
+                        message="Logical operator 'not' requires 'items', 'field', or 'fields'."
+                    )
             else:
-                if f.field:
+                if f.fields:
+                    self._validate_tuple_filter(f, restricted)
+                elif f.field:
                     self._validate_filter_field(f.field, restricted)
+                else:
+                    raise ValidationError(
+                        message=f"Filter operator '{f.op}' requires 'field' or 'fields'."
+                    )
 
     @staticmethod
     def _escape_like_wildcards(val: Any) -> str:
@@ -347,6 +409,77 @@ class SearchEngine:
         if not isinstance(val, str):
             return str(val)
         return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def _extract_tuple_row(self, entry: Any, fields: list[str]) -> list[Any]:
+        """Extract ordered scalar values from a sequence or mapping for composite filters.
+
+        Args:
+            entry: A sequence of values or dictionary mapping field names to values.
+            fields: Ordered list of target field names.
+
+        Returns:
+            List of raw scalar values ordered according to `fields`.
+
+        Raises:
+            ValidationError: If the entry structure or length does not match `fields`.
+        """
+        if isinstance(entry, dict):
+            missing = [fp for fp in fields if fp not in entry]
+            if missing:
+                raise ValidationError(
+                    message=f"Composite filter entry is missing required fields: {missing}."
+                )
+            return [entry[fp] for fp in fields]
+
+        if isinstance(entry, (list, tuple)):
+            if len(entry) != len(fields):
+                raise ValidationError(
+                    message=f"Composite filter tuple requires {len(fields)} values ({fields}), received {len(entry)}."
+                )
+            return list(entry)
+
+        raise ValidationError(
+            message=f"Composite filter entry must be a list, tuple, or dict matching {fields}."
+        )
+
+    def _build_tuple_expression(self, fields: list[str], op: str, value: Any) -> Any:
+        """Build a composite tuple SQLAlchemy comparison expression.
+
+        Args:
+            fields: Ordered list of model column names.
+            op: Comparison operator ('in', 'not_in', 'eq', 'ne').
+            value: Target tuple value or list of tuple values.
+
+        Returns:
+            A SQLAlchemy binary or tuple comparison expression.
+
+        Raises:
+            ValidationError: If target values are malformed or fail type coercion.
+        """
+        cols = [getattr(self.model, fp) for fp in fields]
+
+        if op in ("in", "not_in"):
+            if not isinstance(value, (list, tuple, set)):
+                raise ValidationError(
+                    message=f"Operator '{op}' with composite fields {fields} requires a list of tuples/mappings."
+                )
+
+            coerced_tuples: list[tuple[Any, ...]] = []
+            for entry in value:
+                raw_row = self._extract_tuple_row(entry, fields)
+                coerced_tuples.append(
+                    tuple(
+                        self._coerce_value(col, val) for col, val in zip(cols, raw_row, strict=True)
+                    )
+                )
+
+            tuple_in_expr = tuple_(*cols).in_(coerced_tuples)
+            return not_(tuple_in_expr) if op == "not_in" else tuple_in_expr
+
+        raw_row = self._extract_tuple_row(value, fields)
+        coerced_row = [self._coerce_value(col, val) for col, val in zip(cols, raw_row, strict=True)]
+        eq_expr = and_(*[col == val for col, val in zip(cols, coerced_row, strict=True)])
+        return not_(eq_expr) if op == "ne" else eq_expr
 
     def _get_operator_expression(self, f: FilterItem) -> Any:
         """Translate a single filter block or logical group into a SQLAlchemy comparison expression.
@@ -371,9 +504,17 @@ class SearchEngine:
                 if not sub_exprs:
                     return None
                 return not_(and_(*sub_exprs))
-            elif f.field:
-                expr = self._build_expression_for_field(self.model, f.field, "eq", f.value)
-                return not_(expr) if expr is not None else None
+            if f.fields:
+                not_tuple_expr = self._build_tuple_expression(f.fields, "eq", f.value)
+                return not_(not_tuple_expr)
+            if f.field:
+                not_field_expr = self._build_expression_for_field(
+                    self.model, f.field, "eq", f.value
+                )
+                return not_(not_field_expr) if not_field_expr is not None else None
+
+        if f.fields:
+            return self._build_tuple_expression(f.fields, f.op, f.value)
 
         if f.field in self.custom_handlers:
             return self.custom_handlers[f.field](f.value)
@@ -443,37 +584,7 @@ class SearchEngine:
         if isinstance(value, (list, tuple, set)):
             return [self._coerce_value(col, v) for v in value]
 
-        try:
-            python_type = getattr(col.type, "python_type", None)
-        except (NotImplementedError, AttributeError):
-            python_type = None
-
-        if python_type is None:
-            return value
-
-        try:
-            if python_type is date and isinstance(value, str):
-                return date.fromisoformat(value.split("T")[0])
-
-            if python_type is datetime and isinstance(value, str):
-                return datetime.fromisoformat(value)
-
-            if python_type is uuid.UUID and isinstance(value, str):
-                return uuid.UUID(value)
-
-            if python_type is bool and isinstance(value, str):
-                return value.lower() in ("true", "1", "yes", "t", "y")
-
-            if python_type in (int, float) and isinstance(value, str):
-                return python_type(value)
-
-        except (ValueError, TypeError) as e:
-            col_name = getattr(col, "key", str(col))
-            raise ValidationError(
-                message=f"Invalid value '{value}' for column '{col_name}': failed to coerce to {python_type.__name__}."
-            ) from e
-
-        return value
+        return coerce_column_value(col, value)
 
     def _compare_column(self, col: Any, op: str, value: Any) -> Any:
         """Build database comparison clauses matching standard and inverted operators.
@@ -510,20 +621,20 @@ class SearchEngine:
 
             if base_op in ("like", "not_like"):
                 pattern = f"%{escaped_value}%"
-                expr = target_col.like(pattern, escape="\\")
+                like_expr = target_col.like(pattern, escape="\\")
             elif base_op in ("ilike", "contains"):
                 pattern = f"%{escaped_value}%"
-                expr = target_col.ilike(pattern, escape="\\")
+                like_expr = target_col.ilike(pattern, escape="\\")
             elif base_op == "startswith":
                 pattern = f"{escaped_value}%"
-                expr = target_col.ilike(pattern, escape="\\")
+                like_expr = target_col.ilike(pattern, escape="\\")
             elif base_op == "endswith":
                 pattern = f"%{escaped_value}"
-                expr = target_col.ilike(pattern, escape="\\")
+                like_expr = target_col.ilike(pattern, escape="\\")
             else:
-                expr = target_col.ilike(f"%{escaped_value}%", escape="\\")
+                like_expr = target_col.ilike(f"%{escaped_value}%", escape="\\")
 
-            return not_(expr) if is_negated else expr
+            return not_(like_expr) if is_negated else like_expr
 
         if op in ("between", "not_between"):
             if not isinstance(value, (list, tuple)) or len(value) != 2:
@@ -533,15 +644,15 @@ class SearchEngine:
                 )
             lower = self._coerce_value(col, value[0])
             upper = self._coerce_value(col, value[1])
-            expr = col.between(lower, upper)
-            return not_(expr) if op == "not_between" else expr
+            between_expr = col.between(lower, upper)
+            return not_(between_expr) if op == "not_between" else between_expr
 
         if op in ("in", "not_in"):
             if not isinstance(value, (list, tuple, set)):
                 value = [value]
             coerced_list = [self._coerce_value(col, v) for v in value]
-            expr = col.in_(coerced_list)
-            return not_(expr) if op == "not_in" else expr
+            in_expr = col.in_(coerced_list)
+            return not_(in_expr) if op == "not_in" else in_expr
 
         coerced_value = self._coerce_value(col, value)
 
@@ -641,6 +752,9 @@ class SearchEngine:
             A securely configured, size-bounded SQLAlchemy SELECT statement.
         """
         query = self.build_base_query(search_in)
-        page_size = search_in.size or 20
+        default_size = getattr(settings, "PAGINATION_DEFAULT_SIZE", 20)
+        max_size = getattr(settings, "PAGINATION_MAX_SIZE", 100)
+        raw_size = search_in.size if search_in.size is not None else default_size
+        page_size = min(max(int(raw_size), 1), int(max_size))
         offset = (search_in.page - 1) * page_size
         return query.offset(offset).limit(page_size)

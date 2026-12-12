@@ -61,7 +61,7 @@ storage = [
 ]
 crypto = [
     "argon2-cffi>=23.1.0",
-    "pyjwt>=2.8.0",
+    "pyjwt[crypto]>=2.8.0",
 ]
 dev = [
     "pytest>=8.0.0",
@@ -78,7 +78,7 @@ all = [
     "redis>=5.0.3",
     "aiofiles>=23.2.1",
     "argon2-cffi>=23.1.0",
-    "pyjwt>=2.8.0",
+    "pyjwt[crypto]>=2.8.0",
     "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
@@ -141,12 +141,3 @@ warn_unused_ignores = false
 no_implicit_optional = true
 plugins = ["pydantic.mypy"]
 exclude = ["tests/", "example/"]
-
-[[tool.mypy.overrides]]
-module = [
-    "zcore.web.base_router",
-    "zcore.testing.fixtures",
-    "zcore.db.repository",
-    "zcore.exceptions.handlers",
-]
-ignore_errors = true

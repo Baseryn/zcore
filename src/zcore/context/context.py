@@ -12,6 +12,9 @@ from contextvars import ContextVar, Token
 from typing import Any
 
 _request_context_store: ContextVar[dict[str, Any]] = ContextVar("request_context_store", default={})
+_ambient_context_store: ContextVar[dict[str, Any] | None] = ContextVar(
+    "ambient_context_store", default=None
+)
 
 
 class ZContext:
@@ -63,12 +66,13 @@ class ZContext:
 
     @classmethod
     def initialize(cls) -> Token[dict[str, Any]]:
-        """Resets the context store to an empty state for the current scope.
+        """Resets the context store to an empty or ambient baseline state for the current scope.
 
         Returns:
             A contextvars Token used for restoring the previous state.
         """
-        return _request_context_store.set({})
+        ambient = _ambient_context_store.get()
+        return _request_context_store.set(dict(ambient) if ambient else {})
 
     @classmethod
     def reset(cls, token: Token[dict[str, Any]]) -> None:
@@ -78,6 +82,27 @@ class ZContext:
             token: A valid token returned by a previous context operation.
         """
         _request_context_store.reset(token)
+
+    @classmethod
+    def seed_ambient(cls, store: dict[str, Any]) -> Token[dict[str, Any] | None]:
+        """Registers an ambient context baseline preserved across scope initializations.
+
+        Args:
+            store: Baseline key-value pairs to copy when initializing nested request scopes.
+
+        Returns:
+            A contextvars Token used for restoring the previous ambient baseline.
+        """
+        return _ambient_context_store.set(dict(store))
+
+    @classmethod
+    def reset_ambient(cls, token: Token[dict[str, Any] | None]) -> None:
+        """Restores the ambient baseline store to a state corresponding to the provided token.
+
+        Args:
+            token: A valid token returned by a previous `seed_ambient` call.
+        """
+        _ambient_context_store.reset(token)
 
     @property
     def user_id(self) -> Any | None:

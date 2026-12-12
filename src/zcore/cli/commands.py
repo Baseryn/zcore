@@ -1,12 +1,17 @@
 import contextlib
 import importlib
+import inspect as py_inspect
+import json
 import os
 import secrets
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
+from typing import Annotated, Any, Union, get_args, get_origin
 
+from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 from rich.panel import Panel
 from rich.tree import Tree
@@ -133,7 +138,8 @@ def init_project(
     install_deps: bool = False,
     pkg_manager: str = "pip",
 ) -> None:
-    project_dir = Path(project_name.lower())
+    folder_name = project_name.lower()
+    project_dir = Path(folder_name)
     if project_dir.exists():
         console.print(f"[bold red]❌ Error:[/bold red] Directory '{project_dir}' already exists.")
         sys.exit(1)
@@ -159,7 +165,7 @@ def init_project(
     }
 
     with console.status(
-        f"[bold {ZCORE_PRIMARY}]Scaffolding ZCore project in ./{project_name}...[/bold {ZCORE_PRIMARY}]",
+        f"[bold {ZCORE_PRIMARY}]Scaffolding ZCore project in ./{folder_name}...[/bold {ZCORE_PRIMARY}]",
         spinner="dots",
     ):
         time.sleep(0.4)
@@ -182,9 +188,9 @@ def init_project(
             )
             console.print(status_msg)
 
-    print_step_footer(f"Project '{project_name}' ready!")
+    print_step_footer(f"Project '{folder_name}' ready!")
 
-    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {project_name}/[/bold {ZCORE_PRIMARY}]")
+    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {folder_name}/[/bold {ZCORE_PRIMARY}]")
     tree.add("📄 main.py [dim](FastAPI Lifespan & Kernel)[/dim]")
     tree.add("📄 .env [dim](Configured SECRET_KEY & Database URI)[/dim]")
     tree.add("📄 requirements.txt")
@@ -197,7 +203,7 @@ def init_project(
     console.print()
 
     console.print("[bold]Next steps:[/bold]")
-    console.print(f"  [dim]1.[/dim] [{ZCORE_ACCENT}]cd[/{ZCORE_ACCENT}] {project_name}")
+    console.print(f"  [dim]1.[/dim] [{ZCORE_ACCENT}]cd[/{ZCORE_ACCENT}] {folder_name}")
     if not install_deps:
         console.print(
             f"  [dim]2.[/dim] [{ZCORE_ACCENT}]pip install -r requirements.txt[/{ZCORE_ACCENT}]"
@@ -219,8 +225,9 @@ def start_app(
     selected_components: list[str] | None = None,
     templated_components: list[str] | None = None,
 ) -> None:
+    package_name = app_name.lower().replace("-", "_")
     base_dir = target_dir or Path.cwd()
-    app_dir = base_dir / app_name.lower()
+    app_dir = base_dir / package_name
 
     if app_dir.exists():
         console.print(f"[bold red]❌ Error:[/bold red] App folder '{app_dir}' already exists.")
@@ -228,8 +235,8 @@ def start_app(
 
     app_dir.mkdir(parents=True)
 
-    model_name = "".join(word.capitalize() for word in app_name.split("_"))
-    table_name = app_name.lower()
+    model_name = "".join(word.capitalize() for word in package_name.split("_"))
+    table_name = package_name
 
     context = {
         "ModelName": model_name,
@@ -260,9 +267,9 @@ def start_app(
         for filename, content in files_to_create.items():
             create_file(app_dir / filename, content)
 
-    print_step_footer(f"Modular App '{app_name}' created successfully!")
+    print_step_footer(f"Modular App '{package_name}' created successfully!")
 
-    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {app_name}/[/bold {ZCORE_PRIMARY}]")
+    tree = Tree(f"[bold {ZCORE_PRIMARY}]📁 {package_name}/[/bold {ZCORE_PRIMARY}]")
     for filename in sorted(files_to_create.keys()):
         tree.add(f"📄 {filename}")
     console.print(tree)
@@ -271,7 +278,7 @@ def start_app(
     console.print(
         Panel.fit(
             f"[bold {ZCORE_TEXT}]Register this plugin in your [{ZCORE_ACCENT}]main.py[/{ZCORE_ACCENT}]:[/bold {ZCORE_TEXT}]\n\n"
-            f"[dim]from[/dim] [{ZCORE_ACCENT}]{app_name}.plugin[/{ZCORE_ACCENT}] [dim]import[/dim] [bold yellow]{model_name}Plugin[/bold yellow]\n"
+            f"[dim]from[/dim] [{ZCORE_ACCENT}]{package_name}.plugin[/{ZCORE_ACCENT}] [dim]import[/dim] [bold yellow]{model_name}Plugin[/bold yellow]\n"
             f"[{ZCORE_ACCENT}]kernel.add_plugin[/{ZCORE_ACCENT}]([bold yellow]{model_name}Plugin[/bold yellow]())",
             border_style=ZCORE_PRIMARY,
             title="[bold]Plugin Registration[/bold]",
@@ -302,6 +309,57 @@ def _parse_env_file(env_path: Path) -> dict[str, str]:
     return env_vars
 
 
+def _is_nested_basemodel_annotation(annotation: Any) -> bool:
+    """Determine if a field type annotation resolves to a Pydantic BaseModel subclass."""
+    if annotation is None:
+        return False
+
+    if py_inspect.isclass(annotation) and issubclass(annotation, BaseModel):
+        return True
+
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return _is_nested_basemodel_annotation(args[0]) if args else False
+
+    if origin is Union or origin is types.UnionType:
+        return any(
+            _is_nested_basemodel_annotation(arg)
+            for arg in get_args(annotation)
+            if arg is not type(None)
+        )
+
+    return False
+
+
+def _format_env_line(field_name: str, field_info: Any) -> str:
+    """Format a Settings field into a safe `.env` assignment or commented placeholder."""
+    default_val = field_info.default
+
+    if _is_nested_basemodel_annotation(field_info.annotation) or isinstance(default_val, BaseModel):
+        return f"# {field_name}="
+
+    if default_val is PydanticUndefined or default_val is None:
+        return f"# {field_name}="
+
+    if isinstance(default_val, bool):
+        return f"{field_name}={default_val}"
+
+    if isinstance(default_val, (int, float)):
+        return f"{field_name}={default_val}"
+
+    if isinstance(default_val, (list, dict, tuple, set)):
+        serializable = list(default_val) if isinstance(default_val, (tuple, set)) else default_val
+        return f"{field_name}={json.dumps(serializable)}"
+
+    if isinstance(default_val, str):
+        if not default_val or any(ch.isspace() or ch in ("#", '"', "'", "=") for ch in default_val):
+            return f"{field_name}={json.dumps(default_val)}"
+        return f"{field_name}={default_val}"
+
+    return f"{field_name}={default_val!s}"
+
+
 def run_server(
     app: str | None = None,
     host: str | None = None,
@@ -316,12 +374,12 @@ def run_server(
     """Launch development or production server using hierarchical configuration precedence.
 
     Resolves server settings using the cascading hierarchy: CLI Argument > .env File > Defaults.
-    Forwards any arbitrary standard Uvicorn parameters transparently.
+    Forwards `ENV_FILE` and arbitrary standard Uvicorn parameters transparently to the child process.
 
     Args:
         app: Target application import string (e.g. 'main:app').
         host: Target network interface to bind.
-        port: Target TCP port number.
+        port: TCP port number.
         reload: Flag to enable/disable auto-reload on code modifications.
         workers: Total worker processes count.
         log_level: Logging verbosity level.
@@ -330,7 +388,9 @@ def run_server(
         extra_args: Additional unparsed arguments forwarded directly to Uvicorn.
     """
     work_dir = project_dir or Path.cwd()
-    target_env_file = work_dir / (env_file or ".env")
+    effective_env_arg = env_file or os.getenv("ENV_FILE")
+    env_path = Path(effective_env_arg or ".env")
+    target_env_file = env_path if env_path.is_absolute() else (work_dir / env_path)
     env_vars = _parse_env_file(target_env_file)
 
     target_app = app or env_vars.get("APP_MODULE") or env_vars.get("UVICORN_APP") or "main:app"
@@ -392,6 +452,8 @@ def run_server(
     env["PYTHONPATH"] = (
         f"{work_dir!s}{os.pathsep}{current_pythonpath}" if current_pythonpath else str(work_dir)
     )
+    if effective_env_arg:
+        env["ENV_FILE"] = str(target_env_file)
 
     cmd = [
         sys.executable,
@@ -451,14 +513,14 @@ def gen_env(
     parent_dir = cwd.parent
     module_name = cwd.name
 
+    if str(cwd) not in sys.path:
+        sys.path.insert(0, str(cwd))
+
     if module_name.isidentifier():
         if str(parent_dir) not in sys.path:
             sys.path.insert(0, str(parent_dir))
         with contextlib.suppress(Exception):
             importlib.import_module(f"{module_name}.main")
-
-    if str(cwd) not in sys.path:
-        sys.path.insert(0, str(cwd))
 
     subclasses = Settings.__subclasses__()
     settings_class = (
@@ -474,13 +536,10 @@ def gen_env(
         )
         sys.exit(1)
 
-    env_lines = []
-    for field_name, field_info in settings_class.model_fields.items():
-        default_val = field_info.default
-        if default_val is PydanticUndefined or default_val is None:
-            env_lines.append(f"{field_name}=")
-        else:
-            env_lines.append(f"{field_name}={default_val!s}")
+    env_lines = [
+        _format_env_line(field_name, field_info)
+        for field_name, field_info in settings_class.model_fields.items()
+    ]
 
     try:
         with open(out_path, "w", encoding="utf-8") as f:

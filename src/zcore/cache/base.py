@@ -40,17 +40,18 @@ def _ensure_eviction_task(interval: int | None = None) -> None:
         interval: Rest period duration in seconds between garbage collection sweeps.
     """
     global _eviction_task
-    raw_interval = interval or getattr(settings, "CACHE_EVICTION_INTERVAL", 60)
-    effective_interval: int = int(raw_interval) if raw_interval is not None else 60
+    raw_interval = (
+        interval if interval is not None else getattr(settings, "CACHE_EVICTION_INTERVAL", 60)
+    )
+    effective_interval: int = max(1, int(raw_interval) if raw_interval is not None else 60)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
 
-    if _eviction_task is None or _eviction_task.done():
-        with _eviction_lock:
-            if _eviction_task is None or _eviction_task.done():
-                _eviction_task = loop.create_task(_start_eviction_loop(interval=effective_interval))
+    with _eviction_lock:
+        if _eviction_task is None or _eviction_task.done() or _eviction_task.get_loop() is not loop:
+            _eviction_task = loop.create_task(_start_eviction_loop(interval=effective_interval))
 
 
 def init_cache(redis_url: str | None = None, **kwargs: Any) -> None:
@@ -98,16 +99,22 @@ async def close_cache() -> None:
         task = _eviction_task
         _eviction_task = None
 
-    if task and not task.done():
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    if task and not task.done() and current_loop is not None and task.get_loop() is current_loop:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
         logger.debug("Cache memory eviction loop stopped.")
 
     if _shared_redis_client:
+        client = _shared_redis_client
+        _shared_redis_client = None
         try:
-            await _shared_redis_client.aclose()
-            _shared_redis_client = None
+            await client.aclose()
             logger.debug("Shared Redis cache connection closed successfully.")
         except Exception as e:
             logger.error(f"Failed to cleanly close Redis cache: {e}")
@@ -136,8 +143,14 @@ class BaseCache(Generic[T]):
             default_ttl: Optional default expiration limit in seconds.
         """
         self.prefix = prefix
-        self.default_ttl = default_ttl or getattr(settings, "CACHE_DEFAULT_TTL", 3600)
-        effective_maxsize = local_maxsize or getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        self.default_ttl = (
+            default_ttl if default_ttl is not None else getattr(settings, "CACHE_DEFAULT_TTL", 3600)
+        )
+        effective_maxsize = (
+            local_maxsize
+            if local_maxsize is not None
+            else getattr(settings, "CACHE_LOCAL_MAXSIZE", 1000)
+        )
         self._local_cache = TTLLRUCache(maxsize=effective_maxsize)
 
     @property
@@ -165,6 +178,10 @@ class BaseCache(Generic[T]):
     ) -> T | BaseModel | Any | None:
         """Retrieve and deserialize a cache record by its key.
 
+        Queries Redis when available and only falls back to the local cache when
+        Redis is unconfigured or encounters a connection failure, preventing stale
+        local entries from shadowing authoritative Redis misses or expirations.
+
         Args:
             key: The unique identifier key query.
             target_type: Optional Pydantic model class type to validate the decoded
@@ -178,14 +195,16 @@ class BaseCache(Generic[T]):
         full_key = self._get_key(key)
         client = self.redis_client
         raw_val = None
+        redis_succeeded = False
 
         if client:
             try:
                 raw_val = await client.get(full_key)
+                redis_succeeded = True
             except Exception as e:
                 logger.error(f"Redis get failed in '{self.prefix}': {e}")
 
-        if raw_val is None:
+        if not redis_succeeded:
             raw_val = self._local_cache.get(full_key)
 
         if raw_val is None:
@@ -194,7 +213,7 @@ class BaseCache(Generic[T]):
         try:
             parsed_data = json_loads(raw_val) if isinstance(raw_val, (str, bytes)) else raw_val
 
-            if target_type and issubclass(target_type, BaseModel):
+            if isinstance(target_type, type) and issubclass(target_type, BaseModel):
                 return target_type.model_validate(parsed_data)
 
             return parsed_data
@@ -212,6 +231,10 @@ class BaseCache(Generic[T]):
         """
         _ensure_eviction_task()
         effective_ttl = ttl if ttl is not None else self.default_ttl
+        if effective_ttl <= 0:
+            await self.delete(key)
+            return
+
         full_key = self._get_key(key)
         client = self.redis_client
 
@@ -220,6 +243,7 @@ class BaseCache(Generic[T]):
         if client:
             try:
                 await client.set(full_key, serialized_val, ex=effective_ttl)
+                self._local_cache.delete(full_key)
                 return
             except Exception as e:
                 logger.error(f"Redis set failed in '{self.prefix}': {e}")
@@ -238,7 +262,6 @@ class BaseCache(Generic[T]):
         if client:
             try:
                 await client.delete(full_key)
-                return
             except Exception as e:
                 logger.error(f"Redis delete failed in '{self.prefix}': {e}")
 

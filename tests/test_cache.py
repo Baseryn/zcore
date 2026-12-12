@@ -1,9 +1,13 @@
 import asyncio
+import contextlib
+import datetime
 import gc
 import threading
 import time
+import uuid
+from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import BaseModel
@@ -12,6 +16,7 @@ import zcore.cache.base as base_module
 from zcore.cache.base import BaseCache, _ensure_eviction_task, close_cache, init_cache
 from zcore.cache.ttllru_cache import TTLLRUCache, _active_caches
 from zcore.config import settings
+from zcore.utils.helpers import json_dumps
 
 
 class SampleCachedModel(BaseModel):
@@ -119,6 +124,35 @@ async def test_cache_deserialization_types(
         assert retrieved == payload
 
 
+@pytest.mark.anyio
+async def test_base_cache_target_type_validation_mismatch_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(base_module, "_shared_redis_client", None)
+    cache = BaseCache[Any](prefix="schema_mismatch")
+
+    await cache.set("bad_item", {"id": "not-an-int"})
+    assert await cache.get("bad_item", target_type=SampleCachedModel) is None
+
+
+@pytest.mark.anyio
+async def test_base_cache_complex_types_serialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(base_module, "_shared_redis_client", None)
+    cache = BaseCache[Any](prefix="complex_types")
+    uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    payload = {
+        "uid": uid,
+        "amount": Decimal("42.50"),
+        "created_at": datetime.datetime(2026, 7, 2, 10, 0, 0),
+    }
+
+    await cache.set("record", payload, ttl=30)
+    retrieved = await cache.get("record")
+    assert retrieved["uid"] == str(uid)
+    assert retrieved["amount"] == "42.50"
+    assert "2026-07-02" in retrieved["created_at"]
+
+
 def test_ttllru_lru_eviction() -> None:
     cache = TTLLRUCache(maxsize=3)
     cache.set("k1", "v1")
@@ -207,6 +241,25 @@ def test_ttllru_explicit_delete() -> None:
         assert "k1" not in cache.cache
 
 
+def test_ttllru_negative_maxsize_and_dynamic_default_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    neg_cache = TTLLRUCache(maxsize=-5)
+    assert neg_cache.maxsize == 0
+    neg_cache.set("k", "v", ttl=10)
+    assert neg_cache.get("k") is None
+
+    current_time = 1000.0
+    monkeypatch.setattr("time.time", lambda: current_time)
+    monkeypatch.setattr("zcore.cache.ttllru_cache.time.time", lambda: current_time)
+
+    cache = TTLLRUCache(maxsize=5)
+    with patch.object(settings, "CACHE_DEFAULT_TTL", 5):
+        cache.set("k", "v", ttl=None)
+
+    assert cache.get("k") == "v"
+    current_time += 6
+    assert cache.get("k") is None
+
+
 @pytest.mark.anyio
 async def test_base_cache_prefix_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("zcore.cache.base._shared_redis_client", None)
@@ -235,6 +288,28 @@ async def test_cache_global_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert base_module._eviction_task is None
     assert base_module._shared_redis_client is None
+
+
+@pytest.mark.anyio
+async def test_init_cache_redis_from_url_failure_graceful_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(base_module, "_shared_redis_client", None)
+    monkeypatch.setattr(base_module, "_eviction_task", None)
+    monkeypatch.setattr(base_module, "REDIS_AVAILABLE", True)
+
+    mock_aioredis = MagicMock()
+    mock_aioredis.from_url.side_effect = ConnectionError("Invalid Redis URL")
+    monkeypatch.setattr(base_module, "aioredis", mock_aioredis, raising=False)
+
+    init_cache(redis_url="redis://invalid:9999/0")
+    assert base_module._shared_redis_client is None
+
+    cache = BaseCache[str](prefix="fallback_init")
+    await cache.set("k", "local_ok")
+    assert await cache.get("k") == "local_ok"
+
+    await close_cache()
 
 
 @pytest.mark.anyio
@@ -291,6 +366,47 @@ def test_ensure_eviction_task_outside_event_loop_safe(monkeypatch: pytest.Monkey
     with patch("asyncio.get_running_loop", side_effect=RuntimeError("no running event loop")):
         _ensure_eviction_task()
         assert base_module._eviction_task is None
+
+
+def test_eviction_task_loop_switching_and_cross_loop_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(base_module, "_shared_redis_client", None)
+    monkeypatch.setattr(base_module, "_eviction_task", None)
+
+    loop1 = asyncio.new_event_loop()
+    loop2 = asyncio.new_event_loop()
+    task1 = None
+    task2 = None
+
+    async def _spawn() -> asyncio.Task | None:
+        _ensure_eviction_task(interval=60)
+        return base_module._eviction_task
+
+    try:
+        task1 = loop1.run_until_complete(_spawn())
+        assert task1 is not None
+        assert task1.get_loop() is loop1
+
+        loop2.run_until_complete(close_cache())
+        assert not task1.done()
+
+        task2 = loop2.run_until_complete(_spawn())
+        assert task2 is not None
+        assert task2 is not task1
+        assert task2.get_loop() is loop2
+    finally:
+        if task1 is not None and not task1.done():
+            task1.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                loop1.run_until_complete(task1)
+        if task2 is not None and not task2.done():
+            task2.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                loop2.run_until_complete(task2)
+        base_module._eviction_task = None
+        loop1.close()
+        loop2.close()
 
 
 @pytest.mark.anyio
@@ -361,3 +477,63 @@ async def test_ensure_eviction_task_concurrent_thread_safety(
     assert len(created_tasks) == 1
     assert base_module._eviction_task is created_tasks[0]
     await close_cache()
+
+
+@pytest.mark.anyio
+async def test_base_cache_redis_authoritative_miss_does_not_fallback_to_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = BaseCache[str](prefix="auth_miss")
+    cache._local_cache.set("auth_miss:k1", json_dumps("stale_local"), ttl=60)
+
+    mock_client = AsyncMock()
+    mock_client.get.return_value = None
+    monkeypatch.setattr(base_module, "_shared_redis_client", mock_client)
+
+    assert await cache.get("k1") is None
+    mock_client.get.assert_called_once_with("auth_miss:k1")
+
+
+@pytest.mark.anyio
+async def test_base_cache_set_clears_local_and_non_positive_ttl_deletes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = BaseCache[str](prefix="ttl_test")
+    cache._local_cache.set("ttl_test:k1", json_dumps("stale"), ttl=60)
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(base_module, "_shared_redis_client", mock_client)
+
+    await cache.set("k1", "fresh", ttl=30)
+    mock_client.set.assert_called_once_with("ttl_test:k1", json_dumps("fresh"), ex=30)
+    assert cache._local_cache.get("ttl_test:k1") is None
+
+    mock_client.reset_mock()
+    await cache.set("k1", "expired_immediately", ttl=0)
+    mock_client.set.assert_not_called()
+    mock_client.delete.assert_called_once_with("ttl_test:k1")
+
+
+def test_ttllru_zero_maxsize_and_non_positive_ttl() -> None:
+    zero_cache = TTLLRUCache(maxsize=0)
+    zero_cache.set("k", "v", ttl=60)
+    assert zero_cache.get("k") is None
+
+    normal_cache = TTLLRUCache(maxsize=5)
+    normal_cache.set("k", "v", ttl=60)
+    normal_cache.set("k", "v2", ttl=0)
+    assert normal_cache.get("k") is None
+
+
+@pytest.mark.anyio
+async def test_close_cache_clears_redis_client_on_aclose_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_redis = AsyncMock()
+    mock_redis.aclose.side_effect = RuntimeError("close failure")
+    monkeypatch.setattr(base_module, "_shared_redis_client", mock_redis)
+
+    await close_cache()
+
+    assert base_module._shared_redis_client is None
+    mock_redis.aclose.assert_called_once()

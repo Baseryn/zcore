@@ -18,9 +18,11 @@ from typing import (
     Any,
     Generic,
     TypeVar,
+    Union,
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 
 import structlog
@@ -34,6 +36,10 @@ T = TypeVar("T")
 _current_scope_id: ContextVar[str | None] = ContextVar("scope_id", default=None)
 _scoped_instances: ContextVar[dict[type[Any], Any] | None] = ContextVar(
     "scoped_instances", default=None
+)
+
+_UNWIRABLE_BUILTINS: frozenset[type[Any]] = frozenset(
+    {str, int, float, bool, bytes, bytearray, list, dict, set, tuple, frozenset, object}
 )
 
 
@@ -52,9 +58,14 @@ class CircularDependencyError(DIException):
 class _DependencySignature(list[type[Any]]):
     """Signature mapping preserving list-like inspection while caching parameter names."""
 
-    def __init__(self, kwargs_map: dict[str, type[Any]]) -> None:
+    def __init__(
+        self,
+        kwargs_map: dict[str, type[Any]],
+        optional_map: dict[str, type[Any]] | None = None,
+    ) -> None:
         super().__init__(kwargs_map.values())
         self.kwargs_map: dict[str, type[Any]] = kwargs_map
+        self.optional_map: dict[str, type[Any]] = optional_map or {}
 
 
 class IoCContainer:
@@ -101,6 +112,21 @@ class IoCContainer:
             or in_active_scope
         )
 
+    def _is_resolvable_optional(self, interface: type[Any]) -> bool:
+        """Verify whether an optional dependency is both registered and resolvable in the current scope."""
+        unwrapped = self._unwrap_type(interface)
+        if unwrapped in self._singletons or unwrapped in self._factories:
+            return True
+        if _current_scope_id.get() is not None:
+            current_instances = _scoped_instances.get()
+            in_active_scope = current_instances is not None and unwrapped in current_instances
+            return (
+                in_active_scope
+                or unwrapped in self._scoped_definitions
+                or unwrapped is AsyncSession
+            )
+        return False
+
     @staticmethod
     def _unwrap_type(annotation: Any) -> Any:
         """Recursively unwrap Annotated, Optional, and Union types to extract the target type.
@@ -115,10 +141,7 @@ class IoCContainer:
         if origin is Annotated:
             return IoCContainer._unwrap_type(get_args(annotation)[0])
 
-        is_union = origin is not None and (
-            origin is types.UnionType or str(origin) in ("typing.Union", "<class 'union'>")
-        )
-        if is_union:
+        if origin is Union or origin is types.UnionType:
             args = [arg for arg in get_args(annotation) if arg is not type(None)]
             if len(args) == 1:
                 return IoCContainer._unwrap_type(args[0])
@@ -237,10 +260,24 @@ class IoCContainer:
             The constructed object instance of type `T`.
 
         Raises:
+            DIException: If an unresolved forward reference or unregistered builtin primitive
+                type is encountered.
             CircularDependencyError: If target_class is already present in the active resolution stack.
         """
+        if isinstance(target_class, str):
+            raise DIException(
+                f"Cannot auto-wire unresolved forward reference '{target_class}'. "
+                "Ensure the dependency type is imported at runtime."
+            )
+
         if not inspect.isclass(target_class):
             return target_class
+
+        if target_class in _UNWIRABLE_BUILTINS:
+            raise DIException(
+                f"Cannot auto-wire builtin type '{target_class.__name__}'. "
+                "Provide a default value or register an explicit factory/instance."
+            )
 
         _stack = _stack or set()
         if target_class in _stack:
@@ -257,6 +294,9 @@ class IoCContainer:
                         name: self.resolve(dep, _stack.copy())
                         for name, dep in cached_sig.kwargs_map.items()
                     }
+                    for name, dep in cached_sig.optional_map.items():
+                        if self._is_resolvable_optional(dep):
+                            resolved_kwargs[name] = self.resolve(dep, _stack.copy())
                     return target_class(**resolved_kwargs)
                 resolved_args = [self.resolve(dep, _stack.copy()) for dep in cached_sig]
                 return target_class(*resolved_args)
@@ -272,12 +312,13 @@ class IoCContainer:
                 return target_class()
 
             try:
-                type_hints = get_type_hints(constructor)
+                type_hints = get_type_hints(constructor, include_extras=True)
             except Exception:
                 type_hints = {}
 
             sig = inspect.signature(constructor)
             dependencies_map: dict[str, type[Any]] = {}
+            optional_map: dict[str, type[Any]] = {}
 
             for name, param in sig.parameters.items():
                 if name == "self":
@@ -292,17 +333,23 @@ class IoCContainer:
                 annotation = self._unwrap_type(raw_annotation)
                 has_default = param.default is not inspect.Parameter.empty
 
-                if has_default and not self.is_registered(annotation):
+                if has_default:
+                    if not inspect.isclass(annotation) or annotation in _UNWIRABLE_BUILTINS:
+                        continue
+                    optional_map[name] = annotation
                     continue
 
                 dependencies_map[name] = annotation
 
-            sig_entry = _DependencySignature(dependencies_map)
+            sig_entry = _DependencySignature(dependencies_map, optional_map)
             self._dependency_signature_cache[target_class] = sig_entry
 
             resolved_kwargs = {
                 name: self.resolve(dep, _stack.copy()) for name, dep in sig_entry.kwargs_map.items()
             }
+            for name, dep in sig_entry.optional_map.items():
+                if self._is_resolvable_optional(dep):
+                    resolved_kwargs[name] = self.resolve(dep, _stack.copy())
             return target_class(**resolved_kwargs)
 
         finally:
@@ -415,70 +462,107 @@ async def background_scope(
             structlog.contextvars.bind_contextvars(**prev_structlog_context)
 
 
-def background_task(func: Callable[..., Any]) -> Callable[..., Any]:
+@overload
+def background_task(func: Callable[..., Any]) -> Callable[..., Any]: ...
+
+
+@overload
+def background_task(
+    func: None = None,
+    *,
+    inherit_context: bool = True,
+    **custom_context: Any,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+
+
+def background_task(
+    func: Callable[..., Any] | None = None,
+    *,
+    inherit_context: bool = True,
+    **custom_context: Any,
+) -> Callable[..., Any]:
     """Decorator that wraps a background task with an isolated scope and auto-resolves dependencies.
 
-    Inspects the wrapped function's signature and automatically resolves any unprovided,
-    type-annotated parameters directly from the global IoC container within a dedicated background scope.
-    Supports both asynchronous coroutines and standard synchronous functions.
+    Can be used directly (`@background_task`) or configured with scope parameters
+    (`@background_task(inherit_context=False, ...)`). Inspects the wrapped function's signature
+    and automatically resolves any unprovided, type-annotated parameters directly from the global
+    IoC container within a dedicated background scope. Supports both asynchronous coroutines and
+    standard synchronous functions.
 
     Args:
         func: The target synchronous or asynchronous callable to execute in the background.
+        inherit_context: If True, clones active request context parameters into the background scope.
+        **custom_context: Explicit key-value parameters to seed or override in the background context.
 
     Returns:
-        An asynchronous wrapped callable suitable for scheduling with FastAPI BackgroundTasks.
+        An asynchronous wrapped callable or decorator suitable for FastAPI BackgroundTasks.
     """
-    is_coroutine = inspect.iscoroutinefunction(func)
 
-    def _warn_if_closed_session_passed(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-        for arg in args:
-            if isinstance(arg, AsyncSession):
-                logger.warning(
-                    "Passing an existing AsyncSession directly to a background task is discouraged. "
-                    "Background tasks should allow @background_task to inject an isolated session automatically."
-                )
-        for k, v in kwargs.items():
-            if isinstance(v, AsyncSession):
-                logger.warning(
-                    f"Passing an existing AsyncSession directly via argument '{k}' to a background task is discouraged. "
-                    "Background tasks should allow @background_task to inject an isolated session automatically."
-                )
+    def _wrap(target_func: Callable[..., Any]) -> Callable[..., Any]:
+        is_coroutine = inspect.iscoroutinefunction(target_func)
 
-    def _resolve_injections(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
-        sig = inspect.signature(func)
-        bound_args = sig.bind_partial(*args, **kwargs)
-        resolved_kwargs = dict(kwargs)
+        def _warn_if_closed_session_passed(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            for arg in args:
+                if isinstance(arg, AsyncSession):
+                    logger.warning(
+                        "Passing an existing AsyncSession directly to a background task is discouraged. "
+                        "Background tasks should allow @background_task to inject an isolated session automatically."
+                    )
+            for k, v in kwargs.items():
+                if isinstance(v, AsyncSession):
+                    logger.warning(
+                        f"Passing an existing AsyncSession directly via argument '{k}' to a background task is discouraged. "
+                        "Background tasks should allow @background_task to inject an isolated session automatically."
+                    )
 
-        for param_name, param in sig.parameters.items():
-            if param_name in bound_args.arguments:
-                continue
-            if param.default is not inspect.Parameter.empty:
-                continue
-            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                continue
-            if param.annotation is not inspect.Parameter.empty:
-                annotation = container._unwrap_type(param.annotation)
-                resolved_kwargs[param_name] = container.resolve(annotation)
+        def _resolve_injections(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+            sig = inspect.signature(target_func)
+            bound_args = sig.bind_partial(*args, **kwargs)
+            resolved_kwargs = dict(kwargs)
 
-        return resolved_kwargs
+            try:
+                type_hints = get_type_hints(target_func, include_extras=True)
+            except Exception:
+                type_hints = {}
 
-    if is_coroutine:
+            for param_name, param in sig.parameters.items():
+                if param_name in bound_args.arguments:
+                    continue
+                if param.default is not inspect.Parameter.empty:
+                    continue
+                if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                raw_annotation = type_hints.get(param_name, param.annotation)
+                if raw_annotation is not inspect.Parameter.empty:
+                    annotation = container._unwrap_type(raw_annotation)
+                    resolved_kwargs[param_name] = container.resolve(annotation)
 
-        @functools.wraps(func)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _warn_if_closed_session_passed(args, kwargs)
-            async with background_scope():
-                final_kwargs = _resolve_injections(args, kwargs)
-                return await func(*args, **final_kwargs)
+            return resolved_kwargs
 
-        return async_wrapper
-    else:
+        if is_coroutine:
 
-        @functools.wraps(func)
-        async def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _warn_if_closed_session_passed(args, kwargs)
-            async with background_scope():
-                final_kwargs = _resolve_injections(args, kwargs)
-                return await to_thread.run_sync(functools.partial(func, *args, **final_kwargs))
+            @functools.wraps(target_func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                _warn_if_closed_session_passed(args, kwargs)
+                async with background_scope(inherit_context=inherit_context, **custom_context):
+                    final_kwargs = _resolve_injections(args, kwargs)
+                    return await target_func(*args, **final_kwargs)
 
-        return sync_wrapper
+            return async_wrapper
+        else:
+
+            @functools.wraps(target_func)
+            async def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+                _warn_if_closed_session_passed(args, kwargs)
+                async with background_scope(inherit_context=inherit_context, **custom_context):
+                    final_kwargs = _resolve_injections(args, kwargs)
+                    return await to_thread.run_sync(
+                        functools.partial(target_func, *args, **final_kwargs)
+                    )
+
+            return sync_wrapper
+
+    if func is not None:
+        return _wrap(func)
+
+    return _wrap

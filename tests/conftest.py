@@ -71,6 +71,9 @@ class MockRedis:
     async def close(self) -> None:
         pass
 
+    async def aclose(self) -> None:
+        pass
+
 
 @pytest.fixture(scope="session")
 def anyio_backend() -> str:

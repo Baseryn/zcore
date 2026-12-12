@@ -12,9 +12,10 @@ from pathlib import Path as StdPath
 
 import aiofiles
 import structlog
-from anyio import Path
+from anyio import Path, to_thread
 from fastapi import UploadFile
 
+from zcore.config import settings
 from zcore.exceptions.base import AppException
 from zcore.storage.base import StorageProvider
 from zcore.storage.validators import BaseStorageValidator
@@ -33,20 +34,31 @@ class LocalStorageProvider(StorageProvider):
 
     def __init__(
         self,
-        base_path: str = "./storage",
-        url_prefix: str = "/storage",
+        base_path: str | None = None,
+        url_prefix: str | None = None,
         validators: list[BaseStorageValidator] | None = None,
     ) -> None:
         """Initialize the LocalStorageProvider.
 
         Args:
-            base_path: The root directory reserved for file uploads. Defaults to "./storage".
-            url_prefix: The HTTP prefix mapped to static uploads. Defaults to "/storage".
+            base_path: The root directory reserved for file uploads. Defaults to
+                `Settings.STORAGE_PATH`.
+            url_prefix: The HTTP prefix mapped to static uploads. Defaults to
+                `Settings.STORAGE_URL_PREFIX`.
             validators: Configured file validators. Defaults to None.
         """
-        self.raw_base_path = base_path
-        self.base_path = StdPath(base_path).resolve()
-        self.url_prefix = "/" + url_prefix.strip("/\\") if url_prefix.strip("/\\") else ""
+        effective_base_path = (
+            base_path if base_path is not None else getattr(settings, "STORAGE_PATH", "./storage")
+        )
+        effective_url_prefix = (
+            url_prefix
+            if url_prefix is not None
+            else getattr(settings, "STORAGE_URL_PREFIX", "/storage")
+        )
+        self.raw_base_path = effective_base_path
+        self.base_path = StdPath(effective_base_path).resolve()
+        cleaned_prefix = effective_url_prefix.strip("/\\")
+        self.url_prefix = f"/{cleaned_prefix}" if cleaned_prefix else ""
         self.validators = validators or []
         self.base_path.mkdir(parents=True, exist_ok=True)
 
@@ -60,15 +72,26 @@ class LocalStorageProvider(StorageProvider):
             Normalized POSIX storage key, or None if an explicit path attempts sandbox traversal.
         """
         cleaned = file_path_or_url.replace("\\", "/").strip()
+        if not cleaned or ".." in cleaned.split("/"):
+            return None
 
-        if self.url_prefix and cleaned.startswith(self.url_prefix):
+        if self.url_prefix and (
+            cleaned == self.url_prefix or cleaned.startswith(f"{self.url_prefix}/")
+        ):
             return cleaned[len(self.url_prefix) :].lstrip("/")
 
         try:
             cand = StdPath(cleaned).resolve()
             if cand.is_relative_to(self.base_path):
+                if cand == self.base_path:
+                    return None
                 return cand.relative_to(self.base_path).as_posix()
-            if StdPath(cleaned).is_absolute() or cleaned.startswith(("./", "../")):
+            if StdPath(cleaned).is_absolute() or cleaned.startswith("./"):
+                if not self.url_prefix and cleaned.startswith("/"):
+                    relative_candidate = cleaned.lstrip("/")
+                    sandbox_target = (self.base_path / relative_candidate).resolve()
+                    if sandbox_target.exists() or not cand.exists():
+                        return relative_candidate
                 return None
         except Exception:
             pass
@@ -160,7 +183,7 @@ class LocalStorageProvider(StorageProvider):
         Raises:
             AppException: If path traversal is detected or a filesystem write failure occurs.
         """
-        self._validate_file(file)
+        await to_thread.run_sync(self._validate_file, file)
 
         try:
             physical_path, web_url = await self._resolve_destination(
@@ -266,7 +289,9 @@ class LocalStorageProvider(StorageProvider):
             return ""
 
         cleaned = file_path_or_url.replace("\\", "/").strip()
-        if self.url_prefix and cleaned.startswith(self.url_prefix):
+        if self.url_prefix and (
+            cleaned == self.url_prefix or cleaned.startswith(f"{self.url_prefix}/")
+        ):
             return cleaned
 
         key = self._extract_key(file_path_or_url)

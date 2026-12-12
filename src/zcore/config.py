@@ -69,12 +69,20 @@ class Settings(BaseSettings):
 
     This class parses configuration variables from both environment variables and
     optional file-based sources. It manages configuration for database, logging,
-    authentication, storage, timezones, pagination boundaries, caching, and stream capacities.
+    authentication, password hashing, storage, timezones, pagination boundaries,
+    caching, and stream capacities.
     """
 
     model_config = SettingsConfigDict(
         env_file=os.getenv("ENV_FILE", ".env"), extra="ignore", case_sensitive=True
     )
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if "_env_file" not in kwargs:
+            env_file = os.getenv("ENV_FILE")
+            if env_file:
+                kwargs["_env_file"] = env_file
+        super().__init__(*args, **kwargs)
 
     DATABASE: DatabaseSettings = Field(default_factory=DatabaseSettings)
     DATABASE_URL: str = "sqlite+aiosqlite:///zcore.db"
@@ -90,11 +98,17 @@ class Settings(BaseSettings):
     AUTO_CONVERT_TIMEZONE: bool = True
 
     SECRET_KEY: str = "zcore-insecure-fallback-secret-key-must-be-changed"
+    JWT_PRIVATE_KEY: str | None = None
+    JWT_PUBLIC_KEY: str | None = None
     PROJECT_NAME: str = "ZCore Application"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     AUTH_CACHE_TTL: int = 300
+
+    ARGON2_MEMORY_COST: int = 65536
+    ARGON2_TIME_COST: int = 3
+    ARGON2_PARALLELISM: int = 4
 
     PAGINATION_DEFAULT_SIZE: int = 20
     PAGINATION_MAX_SIZE: int = 100
@@ -173,21 +187,39 @@ def get_settings(settings_class: type[T] = Settings) -> T:  # type: ignore[assig
     Returns:
         The resolved settings instance of type `T`.
     """
-    try:
-        if not container.is_registered(settings_class):
-            raise DIException(f"Settings class {settings_class.__name__} is not initialized.")
-        return cast(T, container.resolve(settings_class))
-    except Exception:
-        settings_inst = settings_class()
-        initialize_settings(settings_inst)
-        return cast(T, settings_inst)
+    if container.is_registered(settings_class):
+        try:
+            return cast(T, container.resolve(settings_class))
+        except DIException:
+            pass
+    settings_inst = settings_class()
+    initialize_settings(settings_inst)
+    return cast(T, settings_inst)
 
 
 class SettingsProxy:
-    """Proxy object providing lazy attribute access to the active settings instance."""
+    """Proxy object providing lazy attribute access and forwarding to the active settings instance."""
+
+    __slots__ = ()
+
+    @property
+    def __dict__(self) -> dict[str, Any]:  # type: ignore[override]
+        return get_settings().__dict__
+
+    def __dir__(self) -> list[str]:
+        return dir(get_settings())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(get_settings(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(get_settings(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(get_settings(), name)
+
+    def __repr__(self) -> str:
+        return repr(get_settings())
 
 
 settings = SettingsProxy()

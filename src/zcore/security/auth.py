@@ -68,6 +68,14 @@ class BaseAuth(Generic[T]):
         """
         raise NotImplementedError
 
+    async def invalidate_cache(self, identity: Any) -> None:
+        """Evict the cached authentication record for a specific user identity.
+
+        Args:
+            identity: The identity claim value associated with the cached user entry.
+        """
+        await self.cache.delete(f"user:{identity}")
+
     async def __call__(
         self, request: Request, token: str | None = Depends(oauth2_scheme)
     ) -> T | None:
@@ -91,9 +99,9 @@ class BaseAuth(Generic[T]):
         try:
             payload = Security.decode_jwt(token)
             identity = payload.get(self.identity_claim)
-            if not identity or payload.get("type") != self.token_type:
+            if identity is None or identity == "" or payload.get("type") != self.token_type:
                 raise AuthError(message="Invalid token structure or type.")
-        except Exception:
+        except AuthError:
             if not self.auto_error:
                 return None
             raise AuthError(message="Invalid token or token has expired.")
@@ -116,13 +124,29 @@ class BaseAuth(Generic[T]):
                 return None
             raise AuthError(message="User inactive")
 
-        for field_name in type(user_data).model_fields:
+        schema_cls = type(user_data)
+        field_names = list(schema_cls.model_fields.keys()) + list(
+            schema_cls.model_computed_fields.keys()
+        )
+        reserved_ctx_keys = {"action", "_schema_pruned"}
+        for field_name in field_names:
+            if field_name in reserved_ctx_keys:
+                continue
             value = getattr(user_data, field_name)
             if field_name == "id":
                 ctx.user_id = value
             elif field_name == "all_restricted_fields":
                 ctx.restricted_fields = frozenset(value) if value else frozenset()
+            elif field_name == "restricted_fields":
+                if "all_restricted_fields" not in field_names:
+                    ctx.restricted_fields = frozenset(value) if value else frozenset()
             else:
                 ctx.set(field_name, value)
+
+        if "all_restricted_fields" not in field_names and hasattr(
+            user_data, "all_restricted_fields"
+        ):
+            restricted_val = user_data.all_restricted_fields
+            ctx.restricted_fields = frozenset(restricted_val) if restricted_val else frozenset()
 
         return cast(T | None, user_data)

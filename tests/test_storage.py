@@ -1,11 +1,13 @@
 import os
 from collections.abc import AsyncGenerator
 from io import BytesIO
+from unittest.mock import patch
 
 import aiofiles
 import pytest
 from fastapi import UploadFile
 
+from zcore.config import settings
 from zcore.exceptions.base import AppException, ValidationError
 from zcore.kernel.di import container
 from zcore.storage.base import StorageProvider, get_storage_provider
@@ -17,7 +19,9 @@ from zcore.storage.validators import (
 )
 
 
-def create_mock_upload_file(content: bytes, filename: str, size: int | None = None) -> UploadFile:
+def create_mock_upload_file(
+    content: bytes, filename: str | None, size: int | None = None
+) -> UploadFile:
     """Helper creating an in-memory UploadFile instance for testing."""
     file_obj = BytesIO(content)
     upload_file = UploadFile(file=file_obj, filename=filename)
@@ -27,6 +31,35 @@ def create_mock_upload_file(content: bytes, filename: str, size: int | None = No
         if hasattr(upload_file, "size"):
             delattr(upload_file, "size")
     return upload_file
+
+
+@pytest.mark.anyio
+async def test_local_storage_provider_uses_settings_defaults(tmp_path: os.PathLike[str]) -> None:
+    custom_dir = os.path.join(os.fspath(tmp_path), "env_uploads")
+    with (
+        patch.object(settings, "STORAGE_PATH", custom_dir),
+        patch.object(settings, "STORAGE_URL_PREFIX", "/cdn/files"),
+    ):
+        provider = LocalStorageProvider()
+        assert str(provider.base_path) == os.path.realpath(custom_dir)
+        assert provider.url_prefix == "/cdn/files"
+
+        file = create_mock_upload_file(b"configured payload", "note.txt")
+        url = await provider.upload(file, "docs")
+        assert url.startswith("/cdn/files/docs/")
+        assert await provider.exists(url) is True
+
+    empty_prefix_dir = os.path.join(os.fspath(tmp_path), "root_prefix_uploads")
+    with (
+        patch.object(settings, "STORAGE_PATH", empty_prefix_dir),
+        patch.object(settings, "STORAGE_URL_PREFIX", ""),
+    ):
+        provider_no_prefix = LocalStorageProvider()
+        assert provider_no_prefix.url_prefix == ""
+        file2 = create_mock_upload_file(b"root payload", "item.txt")
+        url2 = await provider_no_prefix.upload(file2)
+        assert url2.startswith("/")
+        assert await provider_no_prefix.exists(url2) is True
 
 
 @pytest.mark.anyio
@@ -60,10 +93,22 @@ async def test_storage_path_traversal_prevention(
     assert delete_success is False
 
 
+@pytest.mark.anyio
+async def test_storage_prevents_deleting_base_directory(test_storage_dir: str) -> None:
+    provider = LocalStorageProvider(base_path=test_storage_dir)
+    assert await provider.delete("/storage") is False
+    assert await provider.delete(".") is False
+    assert await provider.delete("") is False
+    assert os.path.isdir(test_storage_dir) is True
+
+
 @pytest.mark.parametrize(
     "content, filename, allowed_mimes, should_pass, error_message",
     [
         (b"\xff\xd8\xff\xe0\x00\x10JFIF", "image.jpg", ["image/jpeg"], True, ""),
+        (b"RIFF\x00\x00\x00\x00WEBP\x00", "image.webp", ["image/webp"], True, ""),
+        (b"%PDF-1.7\n1 0 obj", "doc.pdf", ["application/pdf"], True, ""),
+        (b"GIF89a\x01\x00\x01\x00", "anim.gif", ["image/gif"], True, ""),
         (
             b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
             "image.png",
@@ -80,6 +125,34 @@ async def test_storage_path_traversal_prevention(
             "Security policy violation",
         ),
         (
+            b"<svg onload=alert(1)>",
+            "evil.svg",
+            ["image/svg+xml"],
+            False,
+            "Security policy violation",
+        ),
+        (
+            b"<iframe src='https://evil.example'></iframe>",
+            "evil.txt",
+            ["text/plain"],
+            False,
+            "Security policy violation",
+        ),
+        (
+            b"<!doctype html><html><body>x</body></html>",
+            "evil.txt",
+            ["text/plain"],
+            False,
+            "Security policy violation",
+        ),
+        (
+            b"xlink:href='javascript:alert(1)'",
+            "evil.svg",
+            ["image/svg+xml"],
+            False,
+            "Security policy violation",
+        ),
+        (
             b"MZ\x90\x00\x03\x00\x00\x00",
             "payload.jpg",
             ["image/jpeg"],
@@ -87,6 +160,13 @@ async def test_storage_path_traversal_prevention(
             "Security policy violation",
         ),
         (b"#!/bin/sh\nrm -rf /", "exploit.jpg", ["image/jpeg"], False, "Security policy violation"),
+        (
+            b"\x7fELF\x02\x01\x01\x00",
+            "binary.jpg",
+            ["image/jpeg"],
+            False,
+            "Security policy violation",
+        ),
     ],
 )
 def test_validator_mime_magic_bytes(
@@ -106,6 +186,24 @@ def test_validator_mime_magic_bytes(
         with pytest.raises(ValidationError) as exc_info:
             validator(file)
         assert error_message in str(exc_info.value)
+
+
+def test_validator_mime_detects_xss_across_chunk_boundary() -> None:
+    validator = SafeMimeTypeValidator(allowed_mimes=["image/jpeg"])
+    padding = b"\xff\xd8\xff\xe0" + (b"A" * 65528)
+    payload = padding + b"<script>alert(1)</script>" + (b"B" * 100)
+    file = create_mock_upload_file(payload, "chunk_split.jpg")
+
+    with pytest.raises(ValidationError, match="Active scripts and embedded injections"):
+        validator(file)
+
+
+def test_validator_mime_rejects_text_file_with_null_bytes() -> None:
+    validator = SafeMimeTypeValidator(allowed_mimes=["text/plain"])
+    file = create_mock_upload_file(b"hello\x00world", "fake.txt")
+
+    with pytest.raises(ValidationError, match="MIME-type is not allowed"):
+        validator(file)
 
 
 @pytest.mark.parametrize(
@@ -152,6 +250,16 @@ async def test_storage_successful_upload(test_storage_dir: str) -> None:
     assert os.path.exists(physical_path)
     with open(physical_path, "rb") as f:
         assert f.read() == b"test data content"
+
+
+@pytest.mark.anyio
+async def test_storage_upload_with_none_filename_and_unicode_folder(test_storage_dir: str) -> None:
+    provider = LocalStorageProvider(base_path=test_storage_dir)
+    file = create_mock_upload_file(b"unicode folder payload", None)
+    url = await provider.upload(file, "records/café")
+
+    assert url.startswith("/storage/records/café/")
+    assert await provider.exists(url) is True
 
 
 @pytest.mark.anyio

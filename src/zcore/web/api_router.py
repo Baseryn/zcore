@@ -91,9 +91,9 @@ class ZCoreAPIRoute(APIRoute):
 
             response: Response = await original_route_handler(zcore_request)
 
-            hidden_fields = ctx.restricted_fields
+            has_pruning = bool(ctx.restricted_fields or ctx.get("_schema_pruned"))
             if (
-                hidden_fields
+                has_pruning
                 and "application/json" in response.headers.get("content-type", "").lower()
             ):
                 vary = response.headers.get("vary", "")

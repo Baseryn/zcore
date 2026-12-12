@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from zcore.context.context import _request_context_store, ctx
+from zcore.context.context import ZContext, _request_context_store, ctx
 
 
 @pytest.mark.parametrize(
@@ -87,6 +87,17 @@ def test_context_managers_cleanup() -> None:
         _request_context_store.reset(token)
 
 
+def test_context_scope_temporary_clear_restricted_fields() -> None:
+    token = _request_context_store.set({})
+    try:
+        ctx.restricted_fields = {"password", "ssn"}
+        with ctx.scope(restricted_fields=None):
+            assert ctx.restricted_fields == frozenset()
+        assert ctx.restricted_fields == frozenset({"password", "ssn"})
+    finally:
+        _request_context_store.reset(token)
+
+
 def test_context_core_get_set_remove() -> None:
     token = _request_context_store.set({})
     try:
@@ -131,6 +142,52 @@ async def test_context_async_task_isolation() -> None:
         await asyncio.gather(task_a(), task_b())
     finally:
         _request_context_store.reset(token)
+
+
+@pytest.mark.anyio
+async def test_context_seed_ambient_isolation_and_reset() -> None:
+    base_token = _request_context_store.set({})
+    ambient_token = ZContext.seed_ambient(
+        {"tenant_id": "tenant-base", "restricted_fields": frozenset({"secret"})}
+    )
+    try:
+        async def request_mutator() -> None:
+            req_token = ctx.initialize()
+            try:
+                ctx.set("tenant_id", "tenant-override")
+                ctx.restricted_fields = {"other"}
+                await asyncio.sleep(0.01)
+                assert ctx.get("tenant_id") == "tenant-override"
+                assert ctx.restricted_fields == frozenset({"other"})
+            finally:
+                ctx.reset(req_token)
+
+        async def request_reader() -> None:
+            req_token = ctx.initialize()
+            try:
+                await asyncio.sleep(0.01)
+                assert ctx.get("tenant_id") == "tenant-base"
+                assert ctx.restricted_fields == frozenset({"secret"})
+            finally:
+                ctx.reset(req_token)
+
+        await asyncio.gather(request_mutator(), request_reader())
+
+        fresh_token = ctx.initialize()
+        try:
+            assert ctx.get("tenant_id") == "tenant-base"
+            assert ctx.restricted_fields == frozenset({"secret"})
+        finally:
+            ctx.reset(fresh_token)
+    finally:
+        ZContext.reset_ambient(ambient_token)
+        cleared_token = ctx.initialize()
+        try:
+            assert ctx.get("tenant_id") is None
+            assert ctx.restricted_fields == frozenset()
+        finally:
+            ctx.reset(cleared_token)
+        _request_context_store.reset(base_token)
 
 
 def test_context_nested_scopes() -> None:

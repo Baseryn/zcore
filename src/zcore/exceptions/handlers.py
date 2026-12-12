@@ -6,10 +6,10 @@ into the unified ZCore `ResponseWrapper` envelope with quiet, non-intrusive logg
 """
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -159,9 +159,7 @@ async def request_validation_exception_handler(
     )
 
 
-async def http_exception_handler(
-    request: Request, exc: StarletteHTTPException
-) -> ZCoreJSONResponse:
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
     """Handle standard Starlette and FastAPI `HTTPException` instances.
 
     Args:
@@ -169,8 +167,12 @@ async def http_exception_handler(
         exc: The captured HTTP exception.
 
     Returns:
-        Structured ZCoreJSONResponse mapping the HTTP status code and detail.
+        Structured ZCoreJSONResponse mapping the HTTP status code and detail, or an
+        empty Response for bodyless status codes (204, 304).
     """
+    if exc.status_code in (204, 304):
+        return Response(status_code=exc.status_code, headers=exc.headers)
+
     message = str(exc.detail) if exc.detail else "An HTTP error occurred"
 
     log_func = log.debug if exc.status_code < 500 else log.error
@@ -306,16 +308,20 @@ def register_exception_handlers(
         include_unhandled_exceptions: Register catch-all handler for unhandled `Exception`. Defaults to True.
     """
     if include_app_exceptions:
-        app.add_exception_handler(AppException, app_exception_handler)
+        app.add_exception_handler(AppException, cast(Any, app_exception_handler))
 
     if include_validation_exceptions:
-        app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
+        app.add_exception_handler(
+            RequestValidationError, cast(Any, request_validation_exception_handler)
+        )
 
     if include_http_exceptions:
-        app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+        app.add_exception_handler(StarletteHTTPException, cast(Any, http_exception_handler))
 
     if include_response_validation_exceptions:
-        app.add_exception_handler(ResponseValidationError, response_validation_exception_handler)
+        app.add_exception_handler(
+            ResponseValidationError, cast(Any, response_validation_exception_handler)
+        )
 
     if include_unhandled_exceptions:
         app.add_exception_handler(Exception, unhandled_exception_handler)

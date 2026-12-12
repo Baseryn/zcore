@@ -3,14 +3,14 @@ import uuid
 from abc import ABC
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Annotated, Any, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.params import Depends as DependsClass
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from zcore.context.context import _request_context_store
+from zcore.context.context import _request_context_store, ctx
 from zcore.db.setup import db_manager
 from zcore.kernel.di import (
     CircularDependencyError,
@@ -23,6 +23,11 @@ from zcore.kernel.di import (
     background_task,
     container,
 )
+
+if TYPE_CHECKING:
+
+    class MissingForwardDependency:
+        pass
 
 
 class IService:
@@ -105,6 +110,27 @@ class DeepB:
 class DeepC:
     def __init__(self, a: "DeepA") -> None:
         self.a = a
+
+
+class DiamondD:
+    def __init__(self) -> None:
+        self.id = uuid.uuid4()
+
+
+class DiamondB:
+    def __init__(self, d: DiamondD) -> None:
+        self.d = d
+
+
+class DiamondC:
+    def __init__(self, d: DiamondD) -> None:
+        self.d = d
+
+
+class DiamondA:
+    def __init__(self, b: DiamondB, c: DiamondC) -> None:
+        self.b = b
+        self.c = c
 
 
 class BackgroundTaskWorker:
@@ -214,6 +240,18 @@ def test_circular_dependency(registrations: dict[str, type[Any]]) -> None:
     assert "CircB" in str(exc_info.value)
 
 
+def test_diamond_dependency_resolution_transient_and_scoped() -> None:
+    container.register_transient(DiamondD, DiamondD)
+    resolved_transient = container.resolve(DiamondA)
+    assert resolved_transient.b.d is not resolved_transient.c.d
+
+    container._factories.clear()
+    container.register_scoped(DiamondD, DiamondD)
+    with di_scope("diamond-scope"):
+        resolved_scoped = container.resolve(DiamondA)
+        assert resolved_scoped.b.d is resolved_scoped.c.d
+
+
 @pytest.mark.parametrize(
     "target, dep",
     [
@@ -277,6 +315,19 @@ def test_auto_wire_recursive() -> None:
     assert isinstance(resolved, AutoX)
     assert isinstance(resolved.y, AutoY)
     assert isinstance(resolved.y.z, AutoZ)
+
+
+def test_auto_wire_handles_varargs_untyped_and_keyword_only() -> None:
+    class FlexibleInitService:
+        def __init__(self, raw=None, *args: Any, dep: ForwardB, kw_dep: AutoZ, **kwargs: Any) -> None:
+            self.raw = raw
+            self.dep = dep
+            self.kw_dep = kw_dep
+
+    resolved = container.resolve(FlexibleInitService)
+    assert resolved.raw is None
+    assert isinstance(resolved.dep, ForwardB)
+    assert isinstance(resolved.kw_dep, AutoZ)
 
 
 def test_constructor_and_signature_cache() -> None:
@@ -388,6 +439,67 @@ def test_auto_wire_skips_unregistered_optional_union() -> None:
     assert resolved.service is None
 
 
+def test_auto_wire_skips_unregistered_optional_unwirable_class() -> None:
+    class NeedsBuiltinLabel:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    class ServiceWithOptionalUnwirable:
+        def __init__(self, helper: NeedsBuiltinLabel | None = None) -> None:
+            self.helper = helper
+
+    resolved = container.resolve(ServiceWithOptionalUnwirable)
+    assert resolved.helper is None
+
+
+def test_auto_wire_scoped_optional_dependency_resolution() -> None:
+    container.register_scoped(IService, ServiceImpl)
+
+    resolved_outside = container.resolve(ServiceWithRegisteredDefault)
+    assert resolved_outside.service is None
+
+    with di_scope("optional-scope"):
+        resolved_inside = container.resolve(ServiceWithRegisteredDefault)
+        assert isinstance(resolved_inside.service, ServiceImpl)
+
+
+def test_auto_wire_rejects_unwirable_builtins_and_forward_refs() -> None:
+    class NeedsBuiltinStr:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    class NeedsUnresolvedForwardRef:
+        def __init__(self, dep: "MissingForwardDependency") -> None:
+            self.dep = dep
+
+    with pytest.raises(DIException, match="Cannot auto-wire builtin type 'str'"):
+        container.resolve(NeedsBuiltinStr)
+
+    with pytest.raises(DIException, match="unresolved forward reference 'MissingForwardDependency'"):
+        container.resolve(NeedsUnresolvedForwardRef)
+
+
+def test_ioc_container_is_registered_across_lifecycles() -> None:
+    assert container.is_registered(AutoX) is False
+    assert container.is_registered(AsyncSession) is True
+
+    container.register_singleton(IService, ServiceImpl())
+    assert container.is_registered(IService) is True
+    assert container.is_registered(Annotated[IService, "meta"]) is True
+    assert container.is_registered(IService | None) is True
+
+    container.register_transient(ForwardA, ForwardA)
+    assert container.is_registered(ForwardA) is True
+
+    container.register_scoped(ForwardB, ForwardB)
+    assert container.is_registered(ForwardB) is True
+
+    with di_scope("scoped-instance-check"):
+        assert container.is_registered(AutoY) is False
+        container.register_scoped_instance(AutoY, AutoY(AutoZ()))
+        assert container.is_registered(AutoY) is True
+
+
 def test_resolve_scoped_outside_scope_raises_di_exception() -> None:
     container.register_scoped(IService, ServiceImpl)
     assert _current_scope_id.get() is None
@@ -468,6 +580,20 @@ async def test_background_scope_no_inherit_context() -> None:
 
 
 @pytest.mark.anyio
+async def test_background_scope_without_initialized_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db_manager, "_session_factory", None)
+    container.register_scoped(BackgroundTaskWorker, BackgroundTaskWorker)
+
+    async with background_scope(inherit_context=False, mode="stateless"):
+        worker = container.resolve(BackgroundTaskWorker)
+        assert isinstance(worker, BackgroundTaskWorker)
+        assert ctx.get("mode") == "stateless"
+        assert AsyncSession not in (_scoped_instances.get() or {})
+
+
+@pytest.mark.anyio
 async def test_background_scope_exception_cleanup_guarantee() -> None:
     if not db_manager._engine:
         db_manager.init_app("sqlite+aiosqlite:///:memory:")
@@ -520,6 +646,54 @@ async def test_background_task_decorator_sync_execution() -> None:
 
     computed = await sample_sync_job(21)
     assert computed == 42
+
+
+@pytest.mark.anyio
+async def test_background_task_parameterized_decorator_and_positional_args() -> None:
+    if not db_manager._engine:
+        db_manager.init_app("sqlite+aiosqlite:///:memory:")
+
+    container.register_scoped(BackgroundTaskWorker, BackgroundTaskWorker)
+    parent_token = _request_context_store.set({"user_id": "parent-user"})
+
+    try:
+
+        @background_task(inherit_context=False, source="cron")
+        async def isolated_async_job(
+            user_id: str,
+            worker: BackgroundTaskWorker,
+            flag: bool = False,
+            *args: Any,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            return {
+                "arg_user_id": user_id,
+                "ctx_user_id": ctx.user_id,
+                "source": ctx.get("source"),
+                "worker_id": worker.id,
+                "flag": flag,
+                "extra": kwargs.get("extra"),
+            }
+
+        @background_task(inherit_context=False, source="sync-cron")
+        def isolated_sync_job(worker: BackgroundTaskWorker) -> tuple[Any, Any, uuid.UUID]:
+            return ctx.user_id, ctx.get("source"), worker.id
+
+        async_res = await isolated_async_job("u1", flag=True, extra="meta")
+        assert async_res["arg_user_id"] == "u1"
+        assert async_res["ctx_user_id"] is None
+        assert async_res["source"] == "cron"
+        assert async_res["flag"] is True
+        assert async_res["extra"] == "meta"
+        assert isinstance(async_res["worker_id"], uuid.UUID)
+
+        sync_ctx_user, sync_source, sync_worker_id = await isolated_sync_job()
+        assert sync_ctx_user is None
+        assert sync_source == "sync-cron"
+        assert isinstance(sync_worker_id, uuid.UUID)
+        assert ctx.user_id == "parent-user"
+    finally:
+        _request_context_store.reset(parent_token)
 
 
 @pytest.mark.anyio
